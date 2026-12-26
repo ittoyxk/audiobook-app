@@ -693,9 +693,11 @@ code {
 .content {
   flex: 1;
   min-height: 0;
+  overflow-x: hidden;
   overflow-y: auto;
   overscroll-behavior: contain;
   -webkit-overflow-scrolling: touch;
+  touch-action: pan-y;
   padding: 8px 24px 34px;
   scroll-behavior: smooth;
 }
@@ -915,6 +917,8 @@ code {
   display: flex;
   flex-direction: column;
   gap: 18px;
+  min-width: 0;
+  max-width: 100%;
 }
 .folder-strip {
   display: none;
@@ -1061,7 +1065,7 @@ code {
   line-height: 1.5;
   color: var(--label-2);
 }
-.steps li > span {
+.steps li > .steps__num {
   width: 20px;
   height: 20px;
   margin-top: 1px;
@@ -1073,6 +1077,16 @@ code {
   flex-shrink: 0;
   font-size: 11.5px;
   font-weight: 700;
+}
+/* 步骤正文包一层：避免文本节点与行内 <code> 被 flex 当成多个列项挤压 / 撑出横向滚动 */
+.steps__text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.steps__text code {
+  white-space: nowrap;
 }
 .empty-card__actions {
   display: flex;
@@ -3268,26 +3282,52 @@ code {
     flex-direction: column;
     align-items: stretch;
     gap: 12px;
-    padding: 20px 18px 22px;
+    padding: 18px 16px 20px;
     border-radius: 16px;
+    max-width: 100%;
+    overflow: hidden;
   }
   .empty-card__art {
     width: 100%;
-    height: 168px;
+    height: 148px;
     margin: 0 auto;
   }
   .empty-card__ring {
-    width: 132px;
-    height: 132px;
+    width: 116px;
+    height: 116px;
   }
   .empty-card__cover {
-    width: 88px !important;
+    width: 78px !important;
+  }
+  .empty-card__body {
+    max-width: 100%;
   }
   .empty-card__body h2 {
-    font-size: 22px;
+    font-size: 21px;
+  }
+  .empty-card__body p {
+    font-size: 13px;
+    line-height: 1.5;
+  }
+  .steps {
+    margin: 10px 0 14px;
+    gap: 6px;
+  }
+  .steps li {
+    gap: 8px;
+    font-size: 13px;
+    line-height: 1.45;
+  }
+  .steps li > .steps__num {
+    width: 18px;
+    height: 18px;
+    font-size: 11px;
   }
   .empty-card__actions .btn {
     flex: 1 1 auto;
+  }
+  .content--empty {
+    padding-bottom: calc(76px + env(safe-area-inset-bottom));
   }
 
   /* 继续收听：紧凑横卡，进度说明与按钮同一行，避免在首屏挤掉书架 */

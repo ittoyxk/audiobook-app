@@ -521,9 +521,10 @@ export default function App() {
     contentRef.current?.scrollTo({ top: 0 });
   }, [selectedBookId, page]);
 
-  // 同步页面标题到宿主窗口
+  // 同步页面标题：播放中把「集名 · 书名」写入 document.title（飞牛 App WebView / iOS 锁屏
+  // 与部分不支持 Media Session 元数据的宿主会用页面标题显示“正在播放”），宿主标题栏仍保持页面名。
   useEffect(() => {
-    const title = selectedBook
+    const pageTitle = selectedBook
       ? `${selectedBook.title} · ${APP_TITLE}`
       : page === "history"
         ? `播放历史 · ${APP_TITLE}`
@@ -532,14 +533,17 @@ export default function App() {
           : page === "users"
             ? `用户管理 · ${APP_TITLE}`
             : APP_TITLE;
-    document.title = title;
+    const nowPlaying = player.track && player.queue ? `${player.track.title} · ${player.queue.bookTitle}` : "";
     try {
       const sdk = getSdk();
-      sdk.setTitle(title).catch(() => undefined);
+      // sdk.setTitle 会把 document.title 改成页面名（并同步宿主标题栏），
+      // 因此先同步宿主页面名，再把 document.title 覆写为正在播放的「集名 · 书名」。
+      sdk.setTitle(pageTitle).catch(() => undefined);
     } catch {
       // 忽略标题同步失败
     }
-  }, [selectedBook, page]);
+    document.title = nowPlaying ? `${nowPlaying} · ${APP_TITLE}` : pageTitle;
+  }, [selectedBook, page, player.track, player.queue]);
 
   const handleRefresh = useCallback(async () => {
     if (refreshing) return;
@@ -1019,6 +1023,7 @@ export default function App() {
           : `${library.books.length} 本书 · ${library.totalTracks} 集`;
   const showUsersPage = page === "users" && me.isAdmin;
   const showSettingsPage = page === "settings" || page === "users";
+  const libraryIsEmpty = page === "library" && !selectedBook && library.books.length === 0;
 
   return (
     <div className="app">
@@ -1181,7 +1186,7 @@ export default function App() {
           </div>
         </header>
 
-        <div className="content" ref={contentRef}>
+        <div className={`content${libraryIsEmpty ? " content--empty" : ""}`} ref={contentRef}>
           {selectedBook ? (
             <BookDetail
               book={selectedBook}

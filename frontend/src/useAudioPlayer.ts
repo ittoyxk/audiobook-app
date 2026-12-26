@@ -259,6 +259,8 @@ export function useAudioPlayer({ settings, bookSettings, progress, onProgress, s
   const nextRef = useRef<() => void>(() => undefined);
   const seekByRef = useRef<(delta: number) => void>(() => undefined);
   const seekToRef = useRef<(seconds: number) => void>(() => undefined);
+  // 部分 WebView 需要等实际播放后才接受 setActionHandler，播放开始时再次安装动作处理器。
+  const installMediaHandlersRef = useRef<(() => void) | null>(null);
 
   const [queue, setQueue] = useState<Queue | null>(null);
   const [trackIndex, setTrackIndex] = useState(0);
@@ -298,6 +300,52 @@ export function useAudioPlayer({ settings, bookSettings, progress, onProgress, s
     },
     [timeStore],
   );
+
+  /**
+   * 把当前曲目写入系统媒体控制（锁屏 / 通知栏 / 媒体键 / 耳机线控）：
+   * - Media Session 元数据（集名 / 书名 / 封面）与动作处理器；
+   * - 音频元素 title（macOS Now Playing、部分 WebView 读取）；
+   * - 进度状态；页面标题由 App 同步为「集名 · 书名」作为不支持 Media Session 元数据时的兜底。
+   */
+  const applyMediaSession = useCallback(() => {
+    const q = queueRef.current;
+    const idx = indexRef.current;
+    const tr = q?.tracks[idx];
+    const audio = audioRef.current;
+    if (audio) {
+      if (tr && q) audio.title = `${tr.title} · ${q.bookTitle}`;
+      else audio.removeAttribute("title");
+    }
+    const session = getMediaSession();
+    if (!session) return;
+    installMediaHandlersRef.current?.();
+    if (!q || !tr) {
+      try {
+        session.metadata = null;
+        session.playbackState = "none";
+        session.setPositionState();
+      } catch {
+        // 忽略清理失败
+      }
+      return;
+    }
+    if (typeof MediaMetadata !== "undefined") {
+      try {
+        const art = artworkDataUrl(q.bookId, q.bookTitle);
+        session.metadata = new MediaMetadata({
+          title: tr.title,
+          artist: q.bookTitle,
+          album: "听书阁",
+          artwork: art ? [{ src: art, sizes: "512x512", type: "image/png" }] : [],
+        });
+      } catch {
+        // 极少数 WebView 的 MediaMetadata 构造会失败：保留音频标题与页面标题兜底。
+      }
+    }
+    syncMediaPosition(true);
+  }, [syncMediaPosition]);
+  const applyMediaSessionRef = useRef(applyMediaSession);
+  applyMediaSessionRef.current = applyMediaSession;
 
   /** 保存当前播放会话快照（含定时绝对截止时间），供应用最小化 / 关闭后恢复播放与倒计时。 */
   const writeSnapshot = useCallback(() => {
@@ -446,11 +494,17 @@ export function useAudioPlayer({ settings, bookSettings, progress, onProgress, s
   const persistLiveRef = useRef(persistLive);
   persistLiveRef.current = persistLive;
 
-  // 创建唯一的 Audio 实例并绑定事件。
+  // 创建唯一的 Audio 实例并绑定事件；挂到 DOM 中（视觉隐藏），
+  // 以便 iOS Safari / WKWebView 与各 WebView 能把播放接入系统“正在播放” / 锁屏控制。
   useEffect(() => {
     const audio = new Audio();
     audio.preload = "metadata";
+    audio.setAttribute("playsinline", "");
+    audio.setAttribute("webkit-playsinline", "");
+    audio.setAttribute("x5-playsinline", "true");
+    audio.style.cssText = "position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0;pointer-events:none;";
     audioRef.current = audio;
+    if (typeof document !== "undefined" && document.body) document.body.appendChild(audio);
     // 调试 / 自动化验证句柄（不参与业务逻辑）：仅开发模式或带 ?debugAudio=1 打开时暴露。
     const debugAudio =
       import.meta.env.DEV || (typeof location !== "undefined" && new URLSearchParams(location.search).has("debugAudio"));
@@ -491,6 +545,8 @@ export function useAudioPlayer({ settings, bookSettings, progress, onProgress, s
 
       audio.playbackRate = rateRef.current;
       setError(null);
+      // 播放开始前再确认一次元数据 / 动作处理器，兼容只在实际起播时读取的宿主 WebView。
+      applyMediaSessionRef.current();
 
       if (pending.autoplay) {
         audio.play().catch((err: unknown) => {
@@ -548,6 +604,16 @@ export function useAudioPlayer({ settings, bookSettings, progress, onProgress, s
       setError(null);
       lastSnapshotSaveRef.current = Date.now();
       writeSnapshotRef.current();
+      applyMediaSessionRef.current();
+      const session = getMediaSession();
+      if (session) {
+        try {
+          session.playbackState = "playing";
+        } catch {
+          // 忽略
+        }
+        syncMediaPosition(true);
+      }
     };
 
     const handleWaiting = () => {
@@ -562,6 +628,14 @@ export function useAudioPlayer({ settings, bookSettings, progress, onProgress, s
       isPlayingRef.current = false;
       setPlaying(false);
       setLoading(false);
+      const session = getMediaSession();
+      if (session && !audio.ended) {
+        try {
+          session.playbackState = "paused";
+        } catch {
+          // 忽略
+        }
+      }
       // 切换音源过程中的 pause、或尚未加载出新音源（readyState 为 0）时不保存旧位置。
       if (switchingRef.current || audio.readyState === 0) return;
       // 自然播放结束由 ended 处理，这里保存暂停位置。
@@ -641,6 +715,8 @@ export function useAudioPlayer({ settings, bookSettings, progress, onProgress, s
       audio.removeEventListener("error", handleError);
       audio.removeEventListener("ratechange", handleRateChange);
       detachAudioSource(audio);
+      audio.removeAttribute("title");
+      audio.remove();
       audioRef.current = null;
       delete (window as unknown as { __audiobookAudio?: HTMLAudioElement }).__audiobookAudio;
     };
@@ -754,6 +830,7 @@ export function useAudioPlayer({ settings, bookSettings, progress, onProgress, s
         return;
       }
       switchingRef.current = false;
+      applyMediaSessionRef.current();
       audio.play().catch((err: unknown) => {
         const name = err instanceof Error ? err.name : "";
         if (name !== "AbortError" && name !== "NotAllowedError") setError("无法继续播放，请重试");
@@ -839,7 +916,29 @@ export function useAudioPlayer({ settings, bookSettings, progress, onProgress, s
   // 注册系统媒体控制动作：锁屏 / 通知栏 / 耳机线控可播放暂停、切集、快进快退与拖动进度。
   useEffect(() => {
     const session = getMediaSession();
-    if (!session) return;
+    const audio = audioRef.current;
+    if (!session) {
+      // 不支持 Media Session 的 WebView：硬件媒体键若以键盘事件送达，仍可控制播放。
+      const onKeyDownOnly = (event: KeyboardEvent) => {
+        if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
+        if (event.key === "MediaPlayPause") {
+          event.preventDefault();
+          toggleRef.current();
+        } else if (event.key === "MediaTrackNext") {
+          event.preventDefault();
+          nextRef.current();
+        } else if (event.key === "MediaTrackPrevious") {
+          event.preventDefault();
+          prevRef.current();
+        } else if (event.key === "MediaStop") {
+          event.preventDefault();
+          const a = audioRef.current;
+          if (a && !a.paused) a.pause();
+        }
+      };
+      window.addEventListener("keydown", onKeyDownOnly);
+      return () => window.removeEventListener("keydown", onKeyDownOnly);
+    }
     const setHandler = (action: MediaSessionAction, handler: MediaSessionActionHandler | null) => {
       try {
         session.setActionHandler(action, handler);
@@ -851,26 +950,56 @@ export function useAudioPlayer({ settings, bookSettings, progress, onProgress, s
       const step = settingsRef.current.seekStepSec;
       return Number.isFinite(step) && step > 0 ? step : 15;
     };
-    setHandler("play", () => {
-      const audio = audioRef.current;
-      if (audio && audio.paused) toggleRef.current();
-    });
-    setHandler("pause", () => {
-      const audio = audioRef.current;
-      if (audio && !audio.paused) audio.pause();
-    });
-    setHandler("previoustrack", () => prevRef.current());
-    setHandler("nexttrack", () => nextRef.current());
-    setHandler("seekbackward", (details) => seekByRef.current(-(details.seekOffset ?? seekStep())));
-    setHandler("seekforward", (details) => seekByRef.current(details.seekOffset ?? seekStep()));
-    setHandler("seekto", (details) => {
-      if (typeof details.seekTime === "number") seekToRef.current(details.seekTime);
-    });
-    setHandler("stop", () => {
-      const audio = audioRef.current;
-      if (audio && !audio.paused) audio.pause();
-    });
+    const install = () => {
+      setHandler("play", () => {
+        const a = audioRef.current;
+        if (a && a.paused) toggleRef.current();
+      });
+      setHandler("pause", () => {
+        const a = audioRef.current;
+        if (a && !a.paused) a.pause();
+      });
+      setHandler("previoustrack", () => prevRef.current());
+      setHandler("nexttrack", () => nextRef.current());
+      setHandler("seekbackward", (details) => seekByRef.current(-(details.seekOffset ?? seekStep())));
+      setHandler("seekforward", (details) => seekByRef.current(details.seekOffset ?? seekStep()));
+      setHandler("seekto", (details) => {
+        if (typeof details.seekTime === "number" && Number.isFinite(details.seekTime)) seekToRef.current(details.seekTime);
+      });
+      setHandler("stop", () => {
+        const a = audioRef.current;
+        if (a && !a.paused) a.pause();
+      });
+    };
+    install();
+    installMediaHandlersRef.current = install;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
+      switch (event.key) {
+        case "MediaPlayPause":
+          event.preventDefault();
+          toggleRef.current();
+          break;
+        case "MediaTrackNext":
+          event.preventDefault();
+          nextRef.current();
+          break;
+        case "MediaTrackPrevious":
+          event.preventDefault();
+          prevRef.current();
+          break;
+        case "MediaStop":
+          event.preventDefault();
+          if (audio && !audio.paused) audio.pause();
+          break;
+        default:
+          break;
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
     return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      installMediaHandlersRef.current = null;
       for (const action of MEDIA_ACTION_HANDLERS) setHandler(action, null);
       try {
         session.metadata = null;
@@ -961,6 +1090,7 @@ export function useAudioPlayer({ settings, bookSettings, progress, onProgress, s
     setLoading(false);
     timeStore.reset();
     setError(null);
+    if (audio) audio.removeAttribute("title");
     const session = getMediaSession();
     if (session) {
       try {
@@ -982,32 +1112,22 @@ export function useAudioPlayer({ settings, bookSettings, progress, onProgress, s
 
   // 系统媒体控制（锁屏 / 通知栏 / 蓝牙与耳机媒体键）：同步书名、集名与封面。
   useEffect(() => {
-    const session = getMediaSession();
-    if (!session) return;
-    if (!mediaBookId || !mediaTrackId) {
-      try {
-        session.metadata = null;
-        session.playbackState = "none";
-        session.setPositionState();
-      } catch {
-        // 忽略
-      }
-      return;
-    }
-    if (typeof MediaMetadata !== "undefined") {
-      const art = artworkDataUrl(mediaBookId, mediaBookTitle);
-      session.metadata = new MediaMetadata({
-        title: mediaTrackTitle,
-        artist: mediaBookTitle,
-        album: "听书阁",
-        artwork: art ? [{ src: art, sizes: "512x512", type: "image/png" }] : [],
-      });
-    }
+    // mediaBookId / mediaTrackId 变化即重新写入元数据（包括清空）与音频标题。
     lastPositionSyncRef.current = 0;
-    syncMediaPosition(true);
-  }, [mediaBookId, mediaBookTitle, mediaTrackId, mediaTrackTitle, syncMediaPosition]);
+    applyMediaSession();
+    if (mediaBookId && mediaTrackId) {
+      const session = getMediaSession();
+      if (session) {
+        try {
+          session.playbackState = isPlayingRef.current ? "playing" : "paused";
+        } catch {
+          // 忽略
+        }
+      }
+    }
+  }, [mediaBookId, mediaBookTitle, mediaTrackId, mediaTrackTitle, applyMediaSession]);
 
-  // 系统媒体控制播放状态与进度。
+  // 系统媒体控制播放状态与进度；每次起播时重新确认元数据（Android 通知在播放开始时创建）。
   useEffect(() => {
     const session = getMediaSession();
     if (!session) return;
@@ -1017,8 +1137,9 @@ export function useAudioPlayer({ settings, bookSettings, progress, onProgress, s
     }
     session.playbackState = isPlaying ? "playing" : isLoading ? "none" : "paused";
     lastPositionSyncRef.current = 0;
+    if (isPlaying) applyMediaSession();
     syncMediaPosition(true);
-  }, [isPlaying, isLoading, mediaTrackId, syncMediaPosition]);
+  }, [isPlaying, isLoading, mediaTrackId, applyMediaSession, syncMediaPosition]);
 
   return {
     queue: activeQueue,

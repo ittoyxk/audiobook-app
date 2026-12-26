@@ -4,7 +4,8 @@
  * 2. 无头 Chrome 依次以 390×844 / 360×640 / 320×568 手机视口打开应用；
  * 3. 验证：底部标签栏（书架 / 播放历史 / 设置）常显且不溢出、设置与用户管理为独立页面（无弹窗）、
  *    播放后历史记录呈现“正在播放”三态、点击历史记录直接展开播放页并开始播放、
- *    自定义普通成员只读且不出现任何“添加书库”入口、通知媒体会话状态（Media Session）。
+ *    未添加书库时的引导页布局与防拖动、自定义普通成员只读且不出现任何“添加书库”入口、
+ *    系统媒体会话（Media Session / 挂载 audio / 页面标题兜底 / 512px 封面）。
  *
  * 运行：pnpm run test:e2e（需先 pnpm run build 或 build:backend + build:frontend）
  * 可选环境变量：E2E_PORT（默认 5189）、CHROME_PATH、E2E_SHOTS_DIR（输出关键截图目录）
@@ -258,6 +259,98 @@ try {
   await sleep(600);
   await waitUntil(`!!document.querySelector(".app .library .book-card")`, "书架加载");
 
+  await check("未添加书库引导页：步骤列表布局正常、无横向溢出，390 宽一屏显示不可拖动", async () => {
+    const source = `(() => {
+      const orig = window.fetch.bind(window);
+      window.fetch = async (input, init) => {
+        const url = typeof input === "string" ? input : (input && input.url) || "";
+        const res = await orig(input, init);
+        if (url.includes("/api/library") && !url.includes("/refresh")) {
+          try {
+            const data = await res.clone().json();
+            if (data && Array.isArray(data.books) && Array.isArray(data.folders)) {
+              data.folders = []; data.books = []; data.totalTracks = 0; data.totalSize = 0;
+              return new Response(JSON.stringify(data), { status: res.status, headers: { "Content-Type": "application/json" } });
+            }
+          } catch {}
+        }
+        if (url.includes("/api/me")) {
+          try {
+            const data = await res.clone().json();
+            if (data && data.mode === "local") { data.mode = "fnos"; data.uid = 1000; data.username = "dev"; }
+            return new Response(JSON.stringify(data), { status: res.status, headers: { "Content-Type": "application/json" } });
+          } catch {}
+        }
+        return res;
+      };
+    })();`;
+    const added = await send("Page.addScriptToEvaluateOnNewDocument", { source });
+    try {
+      await send("Page.reload");
+      await sleep(700);
+      await waitUntil(`!!document.querySelector(".library .empty-card .steps")`, "未添加书库引导页");
+      for (const [w, h] of [
+        [390, 844],
+        [360, 640],
+        [320, 568],
+      ]) {
+        await setViewport(w, h);
+        const info = await evaluate(`(() => {
+          const card = document.querySelector(".library .empty-card");
+          const steps = [...document.querySelectorAll(".steps li")];
+          const content = document.querySelector(".content");
+          const library = document.querySelector(".library");
+          const rect = (el) => el.getBoundingClientRect();
+          return {
+            steps: steps.length,
+            stepHeights: steps.map((item) => Math.round(rect(item).height)),
+            liOverflow: steps.some((item) => rect(item).right > window.innerWidth + 1 || rect(item.querySelector(".steps__text")).right > window.innerWidth + 1),
+            cardOverflow: rect(card).right > window.innerWidth + 1 || rect(card).left < -1,
+            libraryOverflow: rect(library).right > window.innerWidth + 1,
+            contentScrollX: content.scrollWidth > content.clientWidth + 1,
+          };
+        })()`);
+        assert.equal(info.steps, 3, `${w} 宽应有 3 条引导步骤`);
+        assert.equal(info.liOverflow, false, `${w} 宽引导步骤溢出：${JSON.stringify(info)}`);
+        assert.equal(info.cardOverflow, false, `${w} 宽引导卡片溢出`);
+        assert.equal(info.libraryOverflow, false, `${w} 宽书架容器溢出`);
+        assert.equal(info.contentScrollX, false, `${w} 宽内容区出现横向滚动`);
+        for (const [i, h] of info.stepHeights.entries()) {
+          assert.ok(h > 0 && h < 140, `${w} 宽第 ${i + 1} 步高度异常：${h}`);
+        }
+        assert.deepEqual(await evaluate(OVERFLOW_PROBE), [], `${w} 宽引导页横向溢出`);
+        await screenshot("onboarding-empty");
+      }
+      await setViewport(390, 844);
+      const fit = await evaluate(`(() => {
+        const content = document.querySelector(".content");
+        const card = document.querySelector(".library .empty-card");
+        const firstLi = document.querySelector(".steps li");
+        const num = firstLi?.querySelector(".steps__num");
+        const text = firstLi?.querySelector(".steps__text");
+        return {
+          contentScrollHeight: content.scrollHeight,
+          contentClientHeight: content.clientHeight,
+          cardRight: Math.round(card.getBoundingClientRect().right),
+          numWidth: Math.round(num?.getBoundingClientRect().width || 0),
+          textLeft: Math.round(text?.getBoundingClientRect().left || 0),
+          numRight: Math.round(num?.getBoundingClientRect().right || 0),
+        };
+      })()`);
+      assert.ok(
+        fit.contentScrollHeight <= fit.contentClientHeight + 1,
+        `390 宽引导页应一屏显示、无需拖动：${JSON.stringify(fit)}`,
+      );
+      assert.ok(fit.textLeft >= fit.numRight, `步骤正文应排在序号右侧：${JSON.stringify(fit)}`);
+    } finally {
+      if (added?.identifier) await send("Page.removeScriptToEvaluateOnNewDocument", { identifier: added.identifier });
+      await setViewport(390, 844);
+      await send("Page.reload");
+      await sleep(700);
+      await waitUntil(`!!document.querySelector(".app .library .book-card")`, "恢复书架加载");
+    }
+  });
+
   await check("390 宽：底部标签栏常显三项（书架 / 播放历史 / 设置），无横向溢出", async () => {
     const info = await evaluate(`(() => {
       const tabbar = document.querySelector(".tabbar");
@@ -293,6 +386,27 @@ try {
       return m ? { title: m.title, artist: m.artist, album: m.album, artwork: m.artwork?.length || 0 } : null;
     })()`);
     assert.ok(meta && meta.title && meta.album === "听书阁" && meta.artwork > 0, `Media Session 元数据不完整：${JSON.stringify(meta)}`);
+    const domMedia = await evaluate(`(() => {
+      const audio = document.querySelector("audio");
+      const m = navigator.mediaSession && navigator.mediaSession.metadata;
+      return {
+        audioInDom: !!audio && audio.isConnected,
+        audioTitle: audio?.title || "",
+        docTitle: document.title,
+        metaTitle: m?.title || "",
+        metaArtist: m?.artist || "",
+        artworkSize: m?.artwork?.[0]?.sizes || "",
+        artworkType: m?.artwork?.[0]?.type || "",
+      };
+    })()`);
+    assert.equal(domMedia.audioInDom, true, "音频元素应挂载到 DOM（锁屏 / 通知栏兼容）");
+    assert.ok(
+      domMedia.docTitle.includes(domMedia.metaTitle) && domMedia.docTitle.includes(domMedia.metaArtist),
+      `document.title 应包含集名与书名作为兜底：${JSON.stringify(domMedia)}`,
+    );
+    assert.ok(domMedia.audioTitle.includes(domMedia.metaTitle), `音频元素 title 应包含集名：${JSON.stringify(domMedia)}`);
+    assert.equal(domMedia.artworkSize, "512x512");
+    assert.equal(domMedia.artworkType, "image/png");
     assert.deepEqual(await evaluate(OVERFLOW_PROBE), [], "全屏播放页横向溢出");
     await screenshot("sheet");
 

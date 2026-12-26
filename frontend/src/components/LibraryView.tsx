@@ -203,9 +203,23 @@ export const LibraryView = memo(function LibraryView(props: LibraryViewProps) {
               <>
                 <p>为「听书阁」授权一个存放有声书的目录：目录下的每个一级文件夹就是一本以文件夹命名的书；文件夹内即使还有子目录，也只读取其中的音频并归入同一本书。</p>
                 <ol className="steps">
-                  <li><span>1</span>点击下方「添加书库」，选择存放有声书的目录</li>
-                  <li><span>2</span>目录下的 <code>mp3</code> <code>m4a</code> <code>m4b</code> <code>flac</code> <code>wav</code> <code>ogg</code> <code>opus</code> <code>aac</code> 会被自动识别</li>
-                  <li><span>3</span>第一级文件夹名就是书名，书内子目录中的音频归入同一本书，并按文件名自然排序为各集</li>
+                  <li>
+                    <span className="steps__num">1</span>
+                    <span className="steps__text">点击下方「添加书库」，选择存放有声书的目录</span>
+                  </li>
+                  <li>
+                    <span className="steps__num">2</span>
+                    <span className="steps__text">
+                      目录下的 <code>mp3</code> <code>m4a</code> <code>m4b</code> <code>flac</code> <code>wav</code>{" "}
+                      <code>ogg</code> <code>opus</code> <code>aac</code> 会被自动识别
+                    </span>
+                  </li>
+                  <li>
+                    <span className="steps__num">3</span>
+                    <span className="steps__text">
+                      第一级文件夹名就是书名，书内子目录中的音频归入同一本书，并按文件名自然排序为各集
+                    </span>
+                  </li>
                 </ol>
               </>
             ) : (

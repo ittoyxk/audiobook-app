@@ -3,6 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "description": "听书阁 - 飞牛 fnOS 本地有声书播放应用",
+  "license": "Apache-2.0",
   "scripts": {
     "dev:backend": "pnpm --filter audiobook-backend run dev",
     "dev:frontend": "pnpm --filter audiobook-frontend run dev",
