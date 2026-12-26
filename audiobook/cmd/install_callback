@@ -1,0 +1,4 @@
+#!/bin/bash
+# 安装完成后执行：仅确保运行数据目录存在，可重复执行。
+mkdir -p "${TRIM_PKGVAR}/data" 2>/dev/null
+exit 0

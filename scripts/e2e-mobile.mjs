@@ -1,0 +1,537 @@
+/**
+ * 手机端布局与交互端到端验证（无第三方依赖：Node 内置 WebSocket + Chrome DevTools Protocol）：
+ * 1. 启动临时数据目录的本地开发模式后端（示例书库）；
+ * 2. 无头 Chrome 依次以 390×844 / 360×640 / 320×568 手机视口打开应用；
+ * 3. 验证：底部标签栏（书架 / 播放历史 / 设置）常显且不溢出、设置与用户管理为独立页面（无弹窗）、
+ *    播放后历史记录呈现“正在播放”三态、点击历史记录直接展开播放页并开始播放、
+ *    自定义普通成员只读且不出现任何“添加书库”入口、通知媒体会话状态（Media Session）。
+ *
+ * 运行：pnpm run test:e2e（需先 pnpm run build 或 build:backend + build:frontend）
+ * 可选环境变量：E2E_PORT（默认 5189）、CHROME_PATH、E2E_SHOTS_DIR（输出关键截图目录）
+ */
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import assert from "node:assert/strict";
+import { createDemoLibrary } from "./make-demo-library.mjs";
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const serverEntry = path.join(root, "backend", "dist", "server.js");
+const frontendDist = path.join(root, "frontend", "dist");
+const PORT = Number(process.env.E2E_PORT || 5189);
+const BASE = `http://127.0.0.1:${PORT}/app/audiobook/`;
+const DEBUG_PORT = PORT + 1;
+const SHOTS_DIR = process.env.E2E_SHOTS_DIR || "";
+
+if (!fs.existsSync(serverEntry) || !fs.existsSync(path.join(frontendDist, "index.html"))) {
+  console.error("尚未构建：请先运行 pnpm run build（或 build:backend + build:frontend）。");
+  process.exit(1);
+}
+
+function findChrome() {
+  const candidates = [
+    process.env.CHROME_PATH,
+    "C:/Program Files/Google/Chrome/Application/chrome.exe",
+    "C:/Program Files (x86)/Google/Chrome/Application/chrome.exe",
+    path.join(process.env.LOCALAPPDATA || "", "Google/Chrome/Application/chrome.exe"),
+    "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe",
+    "C:/Program Files/Microsoft/Edge/Application/msedge.exe",
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/usr/bin/google-chrome",
+    "/usr/bin/chromium",
+    "/usr/bin/chromium-browser",
+  ].filter(Boolean);
+  const found = candidates.find((candidate) => fs.existsSync(candidate));
+  if (!found) throw new Error("未找到 Chrome / Edge，可通过 CHROME_PATH 指定浏览器可执行文件路径");
+  return found;
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "audiobook-e2e-"));
+const libraryDir = path.join(tmpRoot, "demo-library");
+const dataDir = path.join(tmpRoot, "data");
+const profileDir = path.join(tmpRoot, "chrome-profile");
+createDemoLibrary(libraryDir);
+
+if (SHOTS_DIR) fs.mkdirSync(SHOTS_DIR, { recursive: true });
+
+// ------------------------------ 启动后端 ------------------------------
+let serverLog = "";
+const server = spawn(process.execPath, [serverEntry], {
+  cwd: root,
+  env: {
+    ...process.env,
+    PORT: String(PORT),
+    GATEWAY_PREFIX: "/app/audiobook",
+    SOCKET_PATH: "",
+    DATA_DIR: dataDir,
+    FRONTEND_DIST: frontendDist,
+    AUDIOBOOK_DEV_DIRS: libraryDir,
+    AUDIOBOOK_DEV_UID: "1000",
+  },
+  stdio: ["ignore", "pipe", "pipe"],
+});
+server.stdout.on("data", (chunk) => {
+  serverLog += chunk.toString();
+});
+server.stderr.on("data", (chunk) => {
+  serverLog += chunk.toString();
+});
+
+async function waitForHttp(url, label, timeoutMs = 20_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const res = await fetch(url);
+      if (res.ok) return;
+    } catch {
+      // 继续等待
+    }
+    await sleep(150);
+  }
+  throw new Error(`${label} 未在预期时间内就绪：\n${serverLog}`);
+}
+
+// ------------------------------ 启动无头浏览器 ------------------------------
+const chrome = spawn(
+  findChrome(),
+  [
+    "--headless=new",
+    "--disable-gpu",
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-extensions",
+    "--mute-audio",
+    "--autoplay-policy=no-user-gesture-required",
+    "--hide-scrollbars",
+    `--remote-debugging-port=${DEBUG_PORT}`,
+    `--user-data-dir=${profileDir}`,
+    "--window-size=390,844",
+    "about:blank",
+  ],
+  { stdio: "ignore" },
+);
+
+let ws = null;
+const pending = new Map();
+let seq = 0;
+let currentWidth = 390;
+let currentHeight = 844;
+
+async function connectCdp() {
+  await waitForHttp(`http://127.0.0.1:${DEBUG_PORT}/json/version`, "无头浏览器调试端口");
+  const targets = await (await fetch(`http://127.0.0.1:${DEBUG_PORT}/json/list`)).json();
+  let page = targets.find((item) => item.type === "page");
+  if (!page) {
+    const created = await fetch(`http://127.0.0.1:${DEBUG_PORT}/json/new?about:blank`, { method: "PUT" });
+    page = await created.json();
+  }
+  ws = new WebSocket(page.webSocketDebuggerUrl);
+  await new Promise((resolve, reject) => {
+    ws.addEventListener("open", resolve, { once: true });
+    ws.addEventListener("error", reject, { once: true });
+  });
+  ws.addEventListener("message", (event) => {
+    const msg = JSON.parse(event.data);
+    if (msg.id && pending.has(msg.id)) {
+      const { resolve, reject } = pending.get(msg.id);
+      pending.delete(msg.id);
+      if (msg.error) reject(new Error(JSON.stringify(msg.error)));
+      else resolve(msg.result);
+    }
+  });
+}
+
+function send(method, params = {}) {
+  return new Promise((resolve, reject) => {
+    const id = ++seq;
+    pending.set(id, { resolve, reject });
+    ws.send(JSON.stringify({ id, method, params }));
+  });
+}
+
+async function evaluate(expression) {
+  const res = await send("Runtime.evaluate", { awaitPromise: true, returnByValue: true, expression });
+  if (res.exceptionDetails) {
+    throw new Error(res.exceptionDetails.exception?.description || JSON.stringify(res.exceptionDetails));
+  }
+  return res.result.value;
+}
+
+async function waitUntil(expression, label, timeoutMs = 8000) {
+  const deadline = Date.now() + timeoutMs;
+  let last;
+  while (Date.now() < deadline) {
+    last = await evaluate(expression).catch(() => undefined);
+    if (last) return last;
+    await sleep(120);
+  }
+  throw new Error(`等待超时：${label}（最后结果：${JSON.stringify(last)}）`);
+}
+
+async function setViewport(width, height) {
+  currentWidth = width;
+  currentHeight = height;
+  await send("Emulation.setDeviceMetricsOverride", {
+    width,
+    height,
+    deviceScaleFactor: 2,
+    mobile: true,
+    screenWidth: width,
+    screenHeight: height,
+  });
+  await send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 5 });
+  await sleep(250);
+}
+
+async function screenshot(name) {
+  if (!SHOTS_DIR) return;
+  const res = await send("Page.captureScreenshot", { format: "png" });
+  fs.writeFileSync(path.join(SHOTS_DIR, `${currentWidth}-${name}.png`), Buffer.from(res.data, "base64"));
+}
+
+async function click(selector, index = 0) {
+  const result = await evaluate(`(() => {
+    const el = document.querySelectorAll(${JSON.stringify(selector)})[${index}];
+    if (!el) return "missing";
+    el.scrollIntoView({ block: "center" });
+    el.click();
+    return "ok";
+  })()`);
+  assert.equal(result, "ok", `点击失败：${selector}[${index}] 不存在`);
+}
+
+async function pressEscape() {
+  await send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27 });
+  await send("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27 });
+}
+
+const results = [];
+async function check(name, fn) {
+  try {
+    await fn();
+    results.push({ name, ok: true });
+    console.log(`  ✓ ${name}`);
+  } catch (error) {
+    results.push({ name, ok: false, error });
+    console.error(`  ✗ ${name}\n    ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
+/** 页面级横向溢出检测：文档、内容区与标签栏都不应超出视口宽度。 */
+const OVERFLOW_PROBE = `(() => {
+  const vw = window.innerWidth;
+  const doc = document.documentElement;
+  const content = document.querySelector(".content");
+  const tabbar = document.querySelector(".tabbar");
+  const offenders = [];
+  if (doc.scrollWidth > vw + 1) offenders.push("document " + doc.scrollWidth + ">" + vw);
+  if (content && content.scrollWidth > content.clientWidth + 1) offenders.push("content " + content.scrollWidth + ">" + content.clientWidth);
+  if (tabbar) {
+    for (const btn of tabbar.querySelectorAll(".tabbar__item")) {
+      const r = btn.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) offenders.push("tabbar item hidden");
+      if (r.left < -1 || r.right > vw + 1) offenders.push("tabbar item overflow " + r.left + ".." + r.right);
+    }
+  }
+  return offenders;
+})()`;
+
+try {
+  await waitForHttp(`${BASE}api/health`, "后端服务");
+  await connectCdp();
+  await send("Page.enable");
+  await send("Runtime.enable");
+  await send("Network.enable");
+  await setViewport(390, 844);
+  await send("Page.navigate", { url: `${BASE}?debugAudio=1` });
+  await sleep(1200);
+
+  // ------------------------------ 管理员（本地开发账号） ------------------------------
+  await waitUntil(`!!document.querySelector(".login") || !!document.querySelector(".app")`, "登录页 / 应用页");
+  const loginStatus = await evaluate(`fetch("api/auth/login", { method: "POST" }).then((r) => r.status)`);
+  assert.equal(loginStatus, 200, "NAS 本地开发登录失败");
+  await send("Page.reload");
+  await sleep(600);
+  await waitUntil(`!!document.querySelector(".app .library .book-card")`, "书架加载");
+
+  await check("390 宽：底部标签栏常显三项（书架 / 播放历史 / 设置），无横向溢出", async () => {
+    const info = await evaluate(`(() => {
+      const tabbar = document.querySelector(".tabbar");
+      const style = tabbar ? getComputedStyle(tabbar) : null;
+      const items = tabbar ? [...tabbar.querySelectorAll(".tabbar__item")] : [];
+      const labelStyle = items[0] ? getComputedStyle(items[0]) : null;
+      return {
+        display: style ? style.display : null,
+        labels: items.map((item) => item.querySelector(".tabbar__label")?.textContent?.trim() || item.textContent.trim()),
+        fontSize: labelStyle ? labelStyle.fontSize : null,
+        bottom: tabbar ? Math.round(tabbar.getBoundingClientRect().bottom) : 0,
+        innerHeight: window.innerHeight,
+      };
+    })()`);
+    assert.equal(info.display, "flex", "标签栏应显示");
+    assert.deepEqual(info.labels, ["书架", "播放历史", "设置"]);
+    assert.ok(parseFloat(info.fontSize) >= 11, `标签文字应不小于 11px，实际 ${info.fontSize}`);
+    assert.ok(Math.abs(info.bottom - info.innerHeight) <= 1, "标签栏应贴紧视口底部");
+    assert.deepEqual(await evaluate(OVERFLOW_PROBE), []);
+    await screenshot("library");
+  });
+
+  await check("点击播放后：自动展开全屏播放页并同步 Media Session，收起后迷你播放器贴在标签栏上方", async () => {
+    await click(".book-card__play", 0);
+    await waitUntil(
+      `(() => { const s = document.querySelector(".player-sheet"); if (!s) return false; const r = s.getBoundingClientRect(); return r.height > 0 && r.width > 0; })()`,
+      "全屏播放页自动展开",
+    );
+    await waitUntil(`(() => { const a = window.__audiobookAudio; return !!a && !a.paused; })()`, "音频开始播放");
+    await waitUntil(`navigator.mediaSession && navigator.mediaSession.playbackState === "playing"`, "Media Session 播放状态同步");
+    const meta = await evaluate(`(() => {
+      const m = navigator.mediaSession && navigator.mediaSession.metadata;
+      return m ? { title: m.title, artist: m.artist, album: m.album, artwork: m.artwork?.length || 0 } : null;
+    })()`);
+    assert.ok(meta && meta.title && meta.album === "听书阁" && meta.artwork > 0, `Media Session 元数据不完整：${JSON.stringify(meta)}`);
+    assert.deepEqual(await evaluate(OVERFLOW_PROBE), [], "全屏播放页横向溢出");
+    await screenshot("sheet");
+
+    // Esc 收起播放页（同时验证焦点陷阱的 Esc 关闭），此时仍在播放并出现迷你播放器
+    await pressEscape();
+    await waitUntil(`!document.querySelector(".player-sheet")`, "Esc 收起播放页");
+    await waitUntil(`(() => { const el = document.querySelector(".mini-player"); if (!el) return false; const r = el.getBoundingClientRect(); return r.height > 0 && r.width > 0; })()`, "迷你播放器显示");
+    const geometry = await evaluate(`(() => {
+      const mini = document.querySelector(".mini-player").getBoundingClientRect();
+      const tabbar = document.querySelector(".tabbar").getBoundingClientRect();
+      return { miniBottom: Math.round(mini.bottom), tabbarTop: Math.round(tabbar.top), miniLeft: Math.round(mini.left), miniRight: Math.round(mini.right), vw: window.innerWidth };
+    })()`);
+    assert.ok(geometry.miniBottom <= geometry.tabbarTop + 1, `迷你播放器与标签栏重叠：${JSON.stringify(geometry)}`);
+    assert.ok(geometry.miniLeft >= 0 && geometry.miniRight <= geometry.vw + 1, "迷你播放器超出视口");
+    await waitUntil(`navigator.mediaSession && navigator.mediaSession.playbackState === "playing"`, "收起后仍在播放");
+    await screenshot("playing");
+  });
+
+  await check("播放历史：每本书一条记录并显示“正在播放”，点击记录直接展开播放页并继续播放", async () => {
+    await click(".tabbar__item", 1);
+    await waitUntil(`document.querySelector(".topbar__heading h1")?.textContent?.trim() === "播放历史" && !!document.querySelector(".history-item")`, "历史页加载");
+    const historyInfo = await evaluate(`(() => {
+      const items = [...document.querySelectorAll(".history-item")];
+      return {
+        count: items.length,
+        active: items[0]?.classList.contains("is-current") && items[0]?.classList.contains("is-playing"),
+        tag: items[0]?.querySelector(".history-item__tag--playing")?.textContent?.trim() || null,
+        hasDelete: !!document.querySelector(".history .btn--danger, .history [aria-label*='删除'], .history [aria-label*='清空']"),
+        activeTab: document.querySelector(".tabbar__item.is-active .tabbar__label")?.textContent?.trim(),
+      };
+    })()`);
+    assert.equal(historyInfo.count, 1, "同一本书应只有一条历史记录");
+    assert.equal(historyInfo.active, true, "当前播放的书应标记 is-current is-playing");
+    assert.equal(historyInfo.tag, "正在播放");
+    assert.equal(historyInfo.activeTab, "播放历史");
+    assert.equal(historyInfo.hasDelete, false, "历史页不应有删除 / 清空入口");
+    assert.deepEqual(await evaluate(OVERFLOW_PROBE), []);
+    await screenshot("history");
+
+    await click(".history-item__main", 0);
+    await waitUntil(`(() => { const s = document.querySelector(".player-sheet"); if (!s) return false; const r = s.getBoundingClientRect(); return r.height > 0; })()`, "全屏播放页展开");
+    await waitUntil(`document.querySelector(".player-sheet .ctrl--main[aria-label='暂停']") !== null`, "播放页处于播放中");
+    await screenshot("sheet");
+    // Esc 收起播放页（焦点陷阱同时生效），回到历史页
+    await pressEscape();
+    await waitUntil(`!document.querySelector(".player-sheet")`, "Esc 收起播放页");
+  });
+
+  await check("设置页（390/360/320）：独立成页、与书架同款页面样式，没有任何弹窗 / 遮罩", async () => {
+    await click(".tabbar__item", 2);
+    await waitUntil(`document.querySelector(".settings-page") !== null`, "设置页加载");
+    for (const [w, h] of [
+      [390, 844],
+      [360, 640],
+      [320, 568],
+    ]) {
+      await setViewport(w, h);
+      const info = await evaluate(`(() => {
+        const page = document.querySelector(".settings-page");
+        if (!page) return null;
+        const style = getComputedStyle(page);
+        const rect = page.getBoundingClientRect();
+        const contentEl = document.querySelector(".content");
+        const contentStyle = getComputedStyle(contentEl);
+        const innerWidth = contentEl.clientWidth - parseFloat(contentStyle.paddingLeft) - parseFloat(contentStyle.paddingRight);
+        const groups = [...page.querySelectorAll(".settings-group__title")].map((el) => el.textContent.trim());
+        const selects = page.querySelectorAll("select").length;
+        const rows = [...page.querySelectorAll(".ios-row")];
+        const maxRight = Math.max(...rows.map((row) => row.getBoundingClientRect().right));
+        return {
+          heading: document.querySelector(".topbar__heading h1")?.textContent?.trim(),
+          activeTab: document.querySelector(".tabbar__item.is-active .tabbar__label")?.textContent?.trim(),
+          display: style.display,
+          flexDir: style.flexDirection,
+          width: Math.round(rect.width),
+          contentWidth: Math.round(innerWidth),
+          groups,
+          selects,
+          maxRowRight: Math.round(maxRight),
+          vw: window.innerWidth,
+          modals: document.querySelectorAll(".modal, .modal-backdrop").length,
+          dialogs: document.querySelectorAll('[role="dialog"]').length,
+        };
+      })()`);
+      assert.ok(info, `设置页在 ${w} 宽下不存在`);
+      assert.equal(info.heading, "设置");
+      assert.equal(info.activeTab, "设置");
+      assert.equal(info.display, "flex");
+      assert.equal(info.flexDir, "column");
+      assert.ok(info.width <= info.vw, "设置页宽度超出视口");
+      assert.ok(info.width >= info.contentWidth - 2, "设置页应与书架内容区同宽（不再是被弹窗包裹的窄卡片）");
+      assert.ok(info.groups.includes("播放") && info.groups.includes("书库目录") && info.groups.includes("账号与缓存"));
+      assert.equal(info.selects, 2, "应有快进步长与默认倍速两个下拉");
+      assert.ok(info.maxRowRight <= info.vw + 1, `设置行在当前宽度溢出：${info.maxRowRight} > ${info.vw}`);
+      assert.equal(info.modals, 0, "不应存在弹窗 / 遮罩");
+      assert.equal(info.dialogs, 0, "设置页不应是对话框");
+      assert.deepEqual(await evaluate(OVERFLOW_PROBE), [], `${w} 宽设置页横向溢出`);
+      await screenshot("settings");
+    }
+    // 回到书架，供后续宽度检查
+    await setViewport(390, 844);
+    await click(".tabbar__item", 0);
+    await waitUntil(`document.querySelector(".library") !== null`, "回到书架");
+  });
+
+  await check("书架 / 历史 / 设置三页在 360 与 320 宽均不横向溢出", async () => {
+    for (const [w, h] of [
+      [360, 640],
+      [320, 568],
+    ]) {
+      await setViewport(w, h);
+      // 书架
+      assert.deepEqual(await evaluate(OVERFLOW_PROBE), [], `${w} 宽书架横向溢出`);
+      const addChip = await evaluate(`!!document.querySelector(".folder-strip .chip--add")`);
+      assert.equal(addChip, true, `本地开发管理员书架应有入口按钮（本地开发模式）：${await evaluate(`document.querySelector(".content")?.innerHTML?.slice(0, 500)`)}`);
+      // 历史
+      await click(".tabbar__item", 1);
+      await waitUntil(`!!document.querySelector(".history-item")`, "历史页");
+      assert.deepEqual(await evaluate(OVERFLOW_PROBE), [], `${w} 宽历史页横向溢出`);
+      const hist = await evaluate(`(() => { const el = document.querySelector(".history-item"); const r = el.getBoundingClientRect(); return { right: Math.round(r.right), vw: window.innerWidth }; })()`);
+      assert.ok(hist.right <= hist.vw + 1, `${w} 宽历史卡片溢出`);
+      // 设置
+      await click(".tabbar__item", 2);
+      await waitUntil(`!!document.querySelector(".settings-page")`, "设置页");
+      assert.deepEqual(await evaluate(OVERFLOW_PROBE), [], `${w} 宽设置页横向溢出`);
+      await click(".tabbar__item", 0);
+      await waitUntil(`!!document.querySelector(".library")`, "书架");
+    }
+    await setViewport(390, 844);
+  });
+
+  // ------------------------------ 普通成员（只读自定义账号） ------------------------------
+  await check("普通成员：只读可播放，书架 / 设置均无“添加书库”入口，历史与设置页正常无弹窗", async () => {
+    const created = await evaluate(`fetch("api/users", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username: "reader", displayName: "只读成员", password: "reader123", isAdmin: false }),
+    }).then(async (r) => ({ status: r.status, body: await r.json().catch(() => null) }))`);
+    assert.ok(created.status === 201 || created.status === 200, `创建普通成员失败：${created.status} ${JSON.stringify(created.body)}`);
+    await evaluate(`fetch("api/auth/logout", { method: "POST" }).then((r) => r.status)`);
+    const login = await evaluate(`fetch("api/auth/custom-login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username: "reader", password: "reader123" }),
+    }).then((r) => r.status)`);
+    assert.equal(login, 200, "普通成员登录失败");
+    await send("Page.reload");
+    await sleep(600);
+    await waitUntil(
+      `!!document.querySelector(".app .library .book-card") && /普通成员/.test(document.querySelector(".user-chip__sub")?.textContent || "")`,
+      "普通成员书架加载",
+    );
+    await screenshot("member-library");
+
+    const memberLib = await evaluate(`(() => {
+      const library = document.querySelector(".library");
+      const text = library ? library.textContent : "";
+      return {
+        addChip: document.querySelectorAll(".folder-strip .chip--add").length,
+        sideAdd: document.querySelectorAll(".side-add").length,
+        hasAddText: /添加书库/.test(text),
+        hasDevBanner: !!document.querySelector(".dev-banner"),
+        editable: document.querySelectorAll(".library input, .library textarea, .library select, .library [contenteditable='true']").length,
+        cards: document.querySelectorAll(".book-card").length,
+      };
+    })()`);
+    assert.equal(memberLib.addChip, 0, "普通成员不应看到添加书库按钮");
+    assert.equal(memberLib.sideAdd, 0, "普通成员不应看到侧边栏添加书库按钮");
+    assert.equal(memberLib.hasAddText, false, "普通成员书架文案不应出现“添加书库”");
+    assert.equal(memberLib.hasDevBanner, false);
+    assert.equal(memberLib.editable, 0);
+    assert.ok(memberLib.cards > 0);
+
+    // 普通成员仍可播放：点击播放同样自动展开全屏播放页，收起后有迷你播放器
+    await click(".book-card__play", 0);
+    await waitUntil(`(() => { const a = window.__audiobookAudio; const s = document.querySelector(".player-sheet"); return !!a && !a.paused && !!s && s.getBoundingClientRect().height > 0; })()`, "普通成员播放");
+    await pressEscape();
+    await waitUntil(`!document.querySelector(".player-sheet") && document.querySelector(".mini-player") !== null`, "普通成员迷你播放器");
+    // 历史页
+    await click(".tabbar__item", 1);
+    await waitUntil(`!!document.querySelector(".history-item")`, "普通成员历史页");
+    const memberHist = await evaluate(`(() => {
+      const item = document.querySelector(".history-item");
+      return {
+        count: document.querySelectorAll(".history-item").length,
+        active: item?.classList.contains("is-current") && item?.classList.contains("is-playing"),
+        tag: item?.querySelector(".history-item__tag--playing")?.textContent?.trim() || null,
+        hasDelete: !!document.querySelector(".history .btn--danger, .history [aria-label*='删除'], .history [aria-label*='清空']"),
+      };
+    })()`);
+    assert.equal(memberHist.count, 1);
+    assert.equal(memberHist.active, true);
+    assert.equal(memberHist.tag, "正在播放");
+    assert.equal(memberHist.hasDelete, false);
+    await screenshot("member-history");
+
+    // 设置页
+    await click(".tabbar__item", 2);
+    await waitUntil(`!!document.querySelector(".settings-page")`, "普通成员设置页");
+    await setViewport(360, 640);
+    const memberSettings = await evaluate(`(() => {
+      const page = document.querySelector(".settings-page");
+      const text = page ? page.textContent : "";
+      return {
+        hasAddFolder: /添加书库目录|添加书库/.test(text),
+        hasRemoveFolder: document.querySelectorAll(".ios-row__action, .folder-item__confirm").length,
+        hasUsersEntry: /用户管理/.test(text),
+        groups: [...page.querySelectorAll(".settings-group__title")].map((el) => el.textContent.trim()),
+        mentionsReadonly: /普通成员|只读/.test(text),
+        modals: document.querySelectorAll(".modal, .modal-backdrop, [role='dialog']").length,
+      };
+    })()`);
+    assert.equal(memberSettings.hasAddFolder, false, "普通成员设置页不应出现添加书库目录");
+    assert.equal(memberSettings.hasRemoveFolder, 0, "普通成员设置页不应出现移除书库按钮");
+    assert.equal(memberSettings.hasUsersEntry, false, "普通成员不应看到用户管理入口");
+    assert.ok(memberSettings.groups.includes("播放") && memberSettings.groups.includes("书库目录"));
+    assert.equal(memberSettings.mentionsReadonly, true, "设置页应说明普通成员只读");
+    assert.equal(memberSettings.modals, 0, "普通成员设置页也不应是弹窗");
+    assert.deepEqual(await evaluate(OVERFLOW_PROBE), []);
+    await screenshot("member-settings");
+  });
+
+  console.log(`\n手机端端到端验证完成：${results.filter((item) => item.ok).length}/${results.length} 项通过`);
+  if (results.some((item) => !item.ok)) process.exitCode = 1;
+} catch (error) {
+  console.error("E2E 运行失败：", error instanceof Error ? error.message : error);
+  process.exitCode = 1;
+} finally {
+  try {
+    ws?.close();
+  } catch {
+    // 忽略
+  }
+  chrome.kill();
+  server.kill("SIGTERM");
+  await sleep(400);
+  try {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  } catch {
+    // Windows 下浏览器可能仍占用临时目录，忽略清理失败
+  }
+}

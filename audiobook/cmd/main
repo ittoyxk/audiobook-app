@@ -1,0 +1,141 @@
+#!/bin/bash
+# 听书阁（audiobook）生命周期脚本：start / stop / status
+# 失败时把用户可见的原因写入 TRIM_TEMP_LOGFILE，再以非零状态退出。
+
+LOG_FILE="${TRIM_PKGVAR}/app.log"
+PID_FILE="${TRIM_PKGVAR}/app.pid"
+export PATH=/var/apps/nodejs_v22/target/bin:$PATH
+
+APP_DIR="${TRIM_APPDEST}/server"
+DATA_DIR="${TRIM_PKGVAR}/data"
+GATEWAY_PREFIX="/app/audiobook"
+SOCKET_PATH="${TRIM_APPDEST}/app.sock"
+# 独立 HTTP 端口：浏览器可通过 http://<NAS 地址>:5001/app/audiobook/ 直接访问；
+# 与 manifest 的 service_port=5001 保持一致（如需修改两者需同步调整）。
+PORT="${PORT:-5001}"
+HOST="${HOST:-0.0.0.0}"
+
+log_msg() {
+  echo "$(date '+%Y-%m-%d %H:%M:%S') - $1" >> "$LOG_FILE"
+}
+
+fail() {
+  echo "$1" > "$TRIM_TEMP_LOGFILE"
+  log_msg "ERROR: $1"
+  exit 1
+}
+
+check_process() {
+  local pid="$1"
+  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+
+status_app() {
+  if [ -f "$PID_FILE" ]; then
+    local pid
+    pid="$(head -n 1 "$PID_FILE" | tr -d '[:space:]')"
+    if check_process "$pid"; then
+      return 0
+    fi
+    rm -f "$PID_FILE"
+  fi
+  return 1
+}
+
+start_app() {
+  if status_app; then
+    return 0
+  fi
+
+  if ! command -v node >/dev/null 2>&1; then
+    fail "启动失败：未找到 Node.js 运行时，请确认依赖 nodejs_v22 已安装并启用。"
+  fi
+
+  if [ ! -f "$APP_DIR/server.js" ]; then
+    fail "启动失败：应用服务文件缺失，请重新安装应用。"
+  fi
+
+  mkdir -p "$DATA_DIR" || fail "启动失败：无法创建应用数据目录。"
+  rm -f "$PID_FILE" "$SOCKET_PATH"
+
+  log_msg "Starting audiobook..."
+  cd "$APP_DIR" || fail "启动失败：无法进入应用安装目录。"
+
+  DATA_DIR="$DATA_DIR" GATEWAY_PREFIX="$GATEWAY_PREFIX" SOCKET_PATH="$SOCKET_PATH" PORT="$PORT" HOST="$HOST" \
+    node server.js >> "$LOG_FILE" 2>&1 &
+  local pid=$!
+  echo "$pid" > "$PID_FILE"
+
+  # 不能只因为后台进程已创建就判定启动成功，需要在超时时间内确认 Socket 已就绪。
+  local count=0
+  while [ "$count" -lt 50 ]; do
+    if ! check_process "$pid"; then
+      rm -f "$PID_FILE"
+      local detail=""
+      if [ -f "$LOG_FILE" ]; then
+        detail="$(tail -n 3 "$LOG_FILE" | tr '\n' ' ')"
+      fi
+      fail "启动失败：服务进程已退出。${detail}"
+    fi
+    if [ -S "$SOCKET_PATH" ]; then
+      log_msg "Service is ready on $SOCKET_PATH"
+      return 0
+    fi
+    sleep 0.3 2>/dev/null || sleep 1
+    count=$((count + 1))
+  done
+
+  kill -TERM "$pid" 2>/dev/null || true
+  rm -f "$PID_FILE" "$SOCKET_PATH"
+  fail "启动失败：服务在约 15 秒内未就绪，请查看应用日志后重试。"
+}
+
+stop_app() {
+  log_msg "Stopping audiobook..."
+
+  if [ ! -f "$PID_FILE" ]; then
+    rm -f "$SOCKET_PATH"
+    return 0
+  fi
+
+  local pid
+  pid="$(head -n 1 "$PID_FILE" | tr -d '[:space:]')"
+
+  if ! check_process "$pid"; then
+    rm -f "$PID_FILE" "$SOCKET_PATH"
+    return 0
+  fi
+
+  kill -TERM "$pid" 2>> "$LOG_FILE" || true
+
+  local count=0
+  while check_process "$pid" && [ "$count" -lt 10 ]; do
+    sleep 1
+    count=$((count + 1))
+  done
+
+  if check_process "$pid"; then
+    kill -KILL "$pid" 2>> "$LOG_FILE" || true
+  fi
+
+  rm -f "$PID_FILE" "$SOCKET_PATH"
+}
+
+case "$1" in
+  start)
+    start_app
+    ;;
+  stop)
+    stop_app
+    ;;
+  status)
+    if status_app; then
+      exit 0
+    fi
+    exit 3
+    ;;
+  *)
+    echo "Unknown command: $1" > "$TRIM_TEMP_LOGFILE"
+    exit 1
+    ;;
+esac

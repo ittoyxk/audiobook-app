@@ -1,0 +1,5 @@
+#!/bin/bash
+# 升级完成后执行：收听进度与设置保存在 TRIM_PKGVAR 下，升级不会覆盖；
+# 书库缓存按需重建，这里无需迁移。可重复执行。
+mkdir -p "${TRIM_PKGVAR}/data" 2>/dev/null
+exit 0

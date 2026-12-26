@@ -1,0 +1,16 @@
+appname=audiobook
+version=1.0.0
+desc=听书阁是专为飞牛 NAS 打造的原生本地有声书播放器：授权书库目录后，每个第一级文件夹自动成为一本书，书内子目录中的音频同样归入同一本并自然排序。支持飞牛 NAS 授权与自定义账号两种登录方式，管理员可在应用内新增、修改、删除用户；iOS 系统风格界面同时适配电脑与手机，主页固定不拖动，开始播放自动弹出播放页。可按每本书独立通过数字输入框设置跳过头尾（0–600 秒），内置 15 / 30 / 60 分钟定时停止，支持倍速、快进快退、断点续听与自动连播；播放页下拉可最小化，关闭重开后恢复播放与定时；音乐不落盘缓存，应用缓存自动清理，音频文件始终留在您的 NAS 上。
+display_name=听书阁
+maintainer=audiobook
+distributor=audiobook
+platform=all
+source=thirdparty
+service_port=5001
+checkport=true
+desktop_uidir=ui
+desktop_applaunchname=audiobook.main
+install_dep_apps=nodejs_v22
+os_min_version=1.2.0401
+ctl_stop=true
+micro_app=true

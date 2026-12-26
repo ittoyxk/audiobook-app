@@ -1,0 +1,4 @@
+#!/bin/bash
+# 卸载清理后执行：只清理应用自己的临时 Socket，不删除任何用户音频文件。
+rm -f "${TRIM_APPDEST}/app.sock" 2>/dev/null || true
+exit 0
