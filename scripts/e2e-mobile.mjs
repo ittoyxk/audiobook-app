@@ -5,7 +5,9 @@
  * 3. 验证：底部标签栏（书架 / 播放历史 / 设置）常显且不溢出、设置与用户管理为独立页面（无弹窗）、
  *    播放后历史记录呈现“正在播放”三态、点击历史记录直接展开播放页并开始播放、
  *    未添加书库时的引导页布局与防拖动、自定义普通成员只读且不出现任何“添加书库”入口、
- *    系统媒体会话（Media Session / 挂载 audio / 页面标题兜底 / 512px 封面）。
+ *    系统媒体会话（Media Session / 挂载 audio / 页面标题兜底 / 512px 封面 / 锁屏只提供上一集·下一集、
+ *    切集与缓冲期间不置 none、回到前台重新同步元数据）、
+ *    播放页封面随分辨率动态缩小且全部操作区始终在首屏。
  *
  * 运行：pnpm run test:e2e（需先 pnpm run build 或 build:backend + build:frontend）
  * 可选环境变量：E2E_PORT（默认 5189）、CHROME_PATH、E2E_SHOTS_DIR（输出关键截图目录）
@@ -425,6 +427,106 @@ try {
     await screenshot("playing");
   });
 
+  await check("锁屏 / 系统媒体控制：只提供上一集 / 下一集（无快进快退），切集与缓冲期间不置 none，回到前台重新同步元数据", async () => {
+    // 包裹 MediaSession 原型方法，记录动作处理器注册、playbackState 与 metadata 写入
+    const patched = await evaluate(`(() => {
+      const session = navigator.mediaSession;
+      if (!session) return false;
+      if (window.__mediaSpy) return true;
+      const proto = Object.getPrototypeOf(session);
+      const spy = { actions: {}, handlers: {}, order: [], states: [], meta: [], position: 0 };
+      window.__mediaSpy = spy;
+      const origSetHandler = proto.setActionHandler;
+      proto.setActionHandler = function (action, handler) {
+        const on = typeof handler === "function";
+        spy.actions[action] = on;
+        spy.handlers[action] = handler;
+        spy.order.push(action + ":" + (on ? "on" : "off"));
+        return origSetHandler.call(this, action, handler);
+      };
+      const stateDesc = Object.getOwnPropertyDescriptor(proto, "playbackState");
+      Object.defineProperty(proto, "playbackState", {
+        configurable: true,
+        get() { return stateDesc.get.call(this); },
+        set(value) { spy.states.push(value); return stateDesc.set.call(this, value); },
+      });
+      const metaDesc = Object.getOwnPropertyDescriptor(proto, "metadata");
+      Object.defineProperty(proto, "metadata", {
+        configurable: true,
+        get() { return metaDesc.get.call(this); },
+        set(value) { spy.meta.push(value && value.title ? value.title : null); return metaDesc.set.call(this, value); },
+      });
+      const origPosition = proto.setPositionState;
+      proto.setPositionState = function (state) { spy.position += 1; return origPosition.call(this, state); };
+      return true;
+    })()`);
+    assert.equal(patched, true, "无头浏览器应支持 navigator.mediaSession");
+
+    // 回到前台（pageshow / focus）应重新写入元数据、重装动作处理器并同步播放状态
+    await evaluate(`(() => { window.dispatchEvent(new Event("pageshow")); window.dispatchEvent(new Event("focus")); return true; })()`);
+    await sleep(250);
+    const resynced = await evaluate(`(() => {
+      const spy = window.__mediaSpy;
+      const meta = navigator.mediaSession.metadata;
+      return {
+        handlers: Object.fromEntries(Object.entries(spy.handlers).map(([key, fn]) => [key, typeof fn === "function"])),
+        lastMeta: spy.meta[spy.meta.length - 1] || null,
+        lastState: spy.states[spy.states.length - 1] || null,
+        state: navigator.mediaSession.playbackState,
+        title: meta ? meta.title : null,
+        position: spy.position,
+      };
+    })()`);
+    for (const action of ["play", "pause", "previoustrack", "nexttrack", "seekto"]) {
+      assert.equal(resynced.handlers[action], true, `锁屏应注册 ${action} 处理器：${JSON.stringify(resynced.handlers)}`);
+    }
+    assert.equal(resynced.handlers.seekbackward || false, false, "不应注册 seekbackward（否则 iOS 锁屏显示快退几秒按钮）");
+    assert.equal(resynced.handlers.seekforward || false, false, "不应注册 seekforward（否则 iOS 锁屏显示快进几秒按钮）");
+    assert.equal(resynced.state, "playing", "回到前台后播放状态应为 playing");
+    assert.equal(resynced.lastState, "playing", "回到前台应重写 playbackState=playing");
+    assert.ok(resynced.title && resynced.lastMeta === resynced.title, `回到前台应重写当前元数据：${JSON.stringify(resynced)}`);
+    assert.ok(resynced.position > 0, "回到前台应同步进度状态");
+
+    // 锁屏「下一集」：切到下一集并更新元数据
+    const firstTitle = resynced.title;
+    await evaluate(`(() => { window.__mediaSpy.states.length = 0; window.__mediaSpy.handlers.nexttrack(); return true; })()`);
+    await waitUntil(
+      `(() => { const m = navigator.mediaSession.metadata; const a = window.__audiobookAudio; return !!a && !a.paused && !!m && !!m.title && m.title !== ${JSON.stringify(firstTitle)}; })()`,
+      "锁屏「下一集」切到下一集",
+    );
+    const nextTitle = await evaluate(`navigator.mediaSession.metadata.title`);
+    assert.notEqual(nextTitle, firstTitle, "下一集应更新锁屏元数据");
+    const nextStates = await evaluate(`window.__mediaSpy.states.slice()`);
+    assert.ok(!nextStates.includes("none"), `切集加载期间不应把 playbackState 写成 none：${JSON.stringify(nextStates)}`);
+
+    // 锁屏「上一集」：回到上一集
+    await evaluate(`(() => { window.__mediaSpy.handlers.previoustrack(); return true; })()`);
+    await waitUntil(
+      `(() => { const m = navigator.mediaSession.metadata; const a = window.__audiobookAudio; return !!a && !a.paused && !!m && m.title === ${JSON.stringify(firstTitle)}; })()`,
+      "锁屏「上一集」切回上一集",
+    );
+
+    // 本章播完自动连播下一集：整个过程 playbackState 不得出现 none（旧实现会在加载新一集时写 none）
+    await evaluate(`(() => { window.__mediaSpy.states.length = 0; window.__audiobookAudio.dispatchEvent(new Event("ended")); return true; })()`);
+    await waitUntil(
+      `(() => { const m = navigator.mediaSession.metadata; const a = window.__audiobookAudio; return !!a && !a.paused && !!m && m.title === ${JSON.stringify(nextTitle)}; })()`,
+      "播完自动连播下一集",
+    );
+    const autoStates = await evaluate(`window.__mediaSpy.states.slice()`);
+    assert.ok(!autoStates.includes("none"), `自动连播加载下一集时不应写 playbackState=none：${JSON.stringify(autoStates)}`);
+    assert.equal(autoStates[autoStates.length - 1], "playing", `连播后最后一帧播放状态应为 playing：${JSON.stringify(autoStates)}`);
+
+    // 缓冲（waiting）期间保持 playing，不写 none、不清空元数据
+    await evaluate(`(() => { window.__mediaSpy.states.length = 0; window.__audiobookAudio.dispatchEvent(new Event("waiting")); return true; })()`);
+    await sleep(350);
+    const waiting = await evaluate(`(() => ({ states: window.__mediaSpy.states.slice(), state: navigator.mediaSession.playbackState, title: navigator.mediaSession.metadata && navigator.mediaSession.metadata.title }))()`);
+    assert.ok(!waiting.states.includes("none"), `缓冲期间不应写 playbackState=none：${JSON.stringify(waiting)}`);
+    assert.equal(waiting.state, "playing", `缓冲期间播放状态应保持 playing：${JSON.stringify(waiting)}`);
+    assert.equal(waiting.title, nextTitle, `缓冲期间不应清空锁屏元数据：${JSON.stringify(waiting)}`);
+    await evaluate(`(() => { const a = window.__audiobookAudio; a.dispatchEvent(new Event("playing")); a.dispatchEvent(new Event("canplay")); return true; })()`);
+    await sleep(200);
+  });
+
   await check("播放历史：每本书一条记录并显示“正在播放”，点击记录直接展开播放页并继续播放", async () => {
     await click(".tabbar__item", 1);
     await waitUntil(`document.querySelector(".topbar__heading h1")?.textContent?.trim() === "播放历史" && !!document.querySelector(".history-item")`, "历史页加载");
@@ -510,6 +612,92 @@ try {
     await setViewport(390, 844);
     await click(".tabbar__item", 0);
     await waitUntil(`document.querySelector(".library") !== null`, "回到书架");
+  });
+
+  await check("播放页：封面随分辨率动态收缩，倍速 / 跳过头尾 / 定时 / 进度条 / 播放控制始终在首屏", async () => {
+    await click(".mini-player__open");
+    await waitUntil(`(() => { const s = document.querySelector(".player-sheet"); if (!s) return false; const r = s.getBoundingClientRect(); return r.height > 0; })()`, "重新展开全屏播放页");
+
+    const probe = (kind) => `(() => {
+      const vw = window.innerWidth, vh = window.innerHeight;
+      const root = ${JSON.stringify(kind)} === "sheet" ? document.querySelector(".player-sheet") : document.querySelector(".player--dock");
+      const section = root ? (${JSON.stringify(kind)} === "sheet" ? root.querySelector(".player--sheet") : root) : null;
+      const box = (el) => { if (!el) return null; const r = el.getBoundingClientRect(); return { top: Math.round(r.top), bottom: Math.round(r.bottom), left: Math.round(r.left), right: Math.round(r.right), width: Math.round(r.width), height: Math.round(r.height) }; };
+      const cover = root ? root.querySelector(".player__cover-wrap .cover") : null;
+      const coverRect = cover ? cover.getBoundingClientRect() : null;
+      return {
+        vw, vh,
+        root: box(section),
+        rootScroll: root ? { sh: root.scrollHeight, ch: root.clientHeight } : null,
+        cover: box(cover),
+        coverRatio: coverRect && coverRect.height > 0 ? +(coverRect.width / coverRect.height).toFixed(3) : null,
+        coverFont: cover ? parseFloat(getComputedStyle(cover.querySelector(".cover__initial")).fontSize) : 0,
+        meta: box(root ? root.querySelector(".player__meta") : null),
+        options: box(root ? root.querySelector(".player__options") : null),
+        timeline: box(root ? root.querySelector(".player__timeline") : null),
+        controls: box(root ? root.querySelector(".player__controls") : null),
+      };
+    })()`;
+
+    const assertFirstScreen = (info, label) => {
+      for (const key of ["options", "timeline", "controls"]) {
+        const b = info[key];
+        assert.ok(b && b.width > 0, `${label} 缺少 ${key} 操作区`);
+        assert.ok(b.top >= 0 && b.bottom <= info.vh + 1, `${label} ${key} 未完整显示在首屏：${JSON.stringify(b)}`);
+        assert.ok(b.left >= -1 && b.right <= info.vw + 1, `${label} ${key} 横向溢出：${JSON.stringify(b)}`);
+      }
+      assert.ok(info.cover.height <= 228 + 1, `${label} 封面高度应不超过 228px，实际 ${info.cover.height}`);
+      assert.ok(info.cover.bottom <= info.meta.top + 1, `${label} 封面与信息区重叠：${JSON.stringify({ cover: info.cover, meta: info.meta })}`);
+      assert.ok(info.rootScroll.sh <= info.rootScroll.ch + 1, `${label} 播放页需滚动才能看到全部操作区：${JSON.stringify(info.rootScroll)}`);
+      if (info.cover.height > 0) {
+        assert.ok(Math.abs(info.coverRatio - 0.75) <= 0.02, `${label} 封面应保持 3:4 比例，实际 ${info.coverRatio}`);
+        assert.ok(info.coverFont <= info.cover.width * 0.5 + 1, `${label} 封面首字应随封面等比缩小：${info.coverFont}px / 宽 ${info.cover.width}px`);
+      }
+    };
+
+    // 1) 手机竖屏三档：播放页正好一屏，封面高度依次变小
+    const coverHeights = [];
+    for (const [w, h] of [
+      [390, 844],
+      [360, 640],
+      [320, 568],
+    ]) {
+      await setViewport(w, h);
+      const info = await evaluate(probe("sheet"));
+      assertFirstScreen(info, `${w}×${h} 全屏播放页`);
+      assert.ok(Math.abs(info.root.height - h) <= 1, `${w}×${h} 播放页应正好等于视口高度，实际 ${info.root.height}`);
+      assert.ok(info.cover.height > 0, `${w}×${h} 封面应可见`);
+      coverHeights.push(info.cover.height);
+      assert.deepEqual(await evaluate(OVERFLOW_PROBE), [], `${w}×${h} 播放页横向溢出`);
+    }
+    assert.ok(
+      coverHeights[0] > coverHeights[1] && coverHeights[1] > coverHeights[2],
+      `封面应随屏幕高度变小而动态缩小：${coverHeights.join(" / ")}`,
+    );
+    await screenshot("player-fit");
+
+    // 2) 手机横屏（极矮视口）：仍优先保留全部操作区，封面收缩到不挤占功能区
+    await setViewport(844, 390);
+    const landscape = await evaluate(probe("sheet"));
+    assertFirstScreen(landscape, "844×390 横屏播放页");
+
+    // 3) 桌面三栏右侧播放栏（较矮窗口）：封面同步收缩，操作区不需要滚动
+    for (const [w, h] of [
+      [1440, 620],
+      [1200, 520],
+    ]) {
+      await send("Emulation.setDeviceMetricsOverride", { width: w, height: h, deviceScaleFactor: 1, mobile: false, screenWidth: w, screenHeight: h });
+      await sleep(350);
+      const info = await evaluate(probe("dock"));
+      assertFirstScreen(info, `${w}×${h} 桌面侧栏播放器`);
+      assert.ok(Math.abs(info.root.height - h) <= 1, `${w}×${h} 侧栏播放器高度应等于视口高度，实际 ${info.root.height}`);
+      assert.ok(info.cover.height > 0 && info.cover.height < 228, `${w}×${h} 桌面封面应随视口高度收缩，实际 ${info.cover.height}`);
+    }
+
+    // 恢复手机视口并收起播放页，回到书架，供后续检查使用
+    await setViewport(390, 844);
+    await click(".player__sheet-head .icon-btn");
+    await waitUntil(`!document.querySelector(".player-sheet")`, "收起播放页");
   });
 
   await check("书架 / 历史 / 设置三页在 360 与 320 宽均不横向溢出", async () => {

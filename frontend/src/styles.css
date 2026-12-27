@@ -1610,16 +1610,21 @@ code {
   gap: 14px;
 }
 .player--dock {
-  padding: 24px 22px 22px;
+  height: 100%;
+  padding: 18px 22px;
+  gap: 12px;
   overflow-y: auto;
   overscroll-behavior: contain;
   -webkit-overflow-scrolling: touch;
 }
 .player--sheet {
-  min-height: 100%;
   max-width: 540px;
   margin: 0 auto;
   padding: 4px 22px calc(28px + env(safe-area-inset-bottom));
+}
+/* 功能操作区优先：除封面区域外各区块不参与压缩，纵向余量全部交给封面吸收 */
+.player > * {
+  flex-shrink: 0;
 }
 .sheet-grabber {
   display: none;
@@ -1653,14 +1658,26 @@ code {
   color: var(--label-2);
   font-variant-numeric: tabular-nums;
 }
+/* 封面区：占满剩余高度并作为可收缩区（flex-basis 0 + min-height 0），空间不足时先缩封面，不挤占任何操作区 */
 .player__cover-wrap {
+  flex: 1 1 0;
+  min-height: 0;
   width: 100%;
   display: flex;
+  align-items: center;
   justify-content: center;
   padding: 6px 0 4px;
 }
+/* 封面按 3/4 比例由高度反推宽度：高度取「可用高度」与「视口高度比例（112–228px）」的较小值，分辨率越小封面越小 */
 .player__cover-wrap .cover {
-  width: min(214px, 60%);
+  width: auto;
+  height: min(100%, clamp(112px, 26vh, 228px));
+  max-width: 100%;
+  container-type: inline-size;
+}
+/* 封面首字随封面宽度等比缩放（44cqw），不再固定 92/96px */
+.player__cover-wrap .cover__initial {
+  font-size: min(44cqw, 96px);
 }
 .player__meta {
   width: 100%;
@@ -2109,8 +2126,10 @@ code {
   background: radial-gradient(120% 55% at 50% 0%, var(--sheet-glow), transparent 70%), var(--bg);
   animation: sheetUp 0.34s cubic-bezier(0.32, 0.72, 0, 1);
 }
+/* 播放页本体固定为视口高度：封面在内部收缩，所有操作区始终留在首屏（极矮视口才由外层滚动兜底） */
 .player-sheet > .player--sheet {
-  flex: 1 0 auto;
+  flex: 1 1 0;
+  min-height: 0;
 }
 .player-sheet .player__sheet-head {
   position: sticky;
@@ -3136,16 +3155,8 @@ code {
   .player-sheet .sheet-grabber {
     display: block;
   }
-  /* 全屏播放页：封面区域吸收纵向余量，进度条与播放控制沉到底部拇指区 */
-  .player-sheet .player__cover-wrap {
-    flex: 1 0 auto;
-    align-items: center;
-  }
   .continue-card__deco {
     display: none;
-  }
-  .player-sheet .player__cover-wrap .cover {
-    width: min(236px, 58vw, 34vh);
   }
 }
 
@@ -3481,12 +3492,7 @@ code {
     padding: 0 18px calc(14px + env(safe-area-inset-bottom));
   }
   .player-sheet .player__cover-wrap {
-    flex: 1 0 auto;
-    align-items: center;
     padding: 4px 0;
-  }
-  .player-sheet .player__cover-wrap .cover {
-    width: min(260px, 64vw, 30vh);
   }
   .player__meta {
     gap: 5px;

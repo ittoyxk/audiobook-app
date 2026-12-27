@@ -9,13 +9,16 @@ const RATES = [0.75, 1, 1.25, 1.5, 1.75, 2];
 const SAVE_INTERVAL_MS = 8000;
 /** 同步系统媒体控制（锁屏 / 通知栏进度条）的最小间隔。 */
 const MEDIA_POSITION_SYNC_MS = 1000;
+/**
+ * 系统媒体控制（锁屏 / 通知栏 / 耳机线控）注册的动作。
+ * 不注册 seekbackward / seekforward：iOS 锁屏在存在快进快退处理器时会显示「快退 / 快进几秒」按钮，
+ * 去掉后改为显示上一集 / 下一集（previoustrack / nexttrack）；拖动进度仍由 seekto 支持。
+ */
 const MEDIA_ACTION_HANDLERS: MediaSessionAction[] = [
   "play",
   "pause",
   "previoustrack",
   "nexttrack",
-  "seekbackward",
-  "seekforward",
   "seekto",
   "stop",
 ];
@@ -234,7 +237,6 @@ export function useAudioPlayer({ settings, bookSettings, progress, onProgress, s
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const queueRef = useRef<Queue | null>(null);
   const indexRef = useRef(0);
-  const settingsRef = useRef(settings);
   const bookSettingsRef = useRef(bookSettings);
   const progressRef = useRef(progress);
   const onProgressRef = useRef(onProgress);
@@ -257,7 +259,6 @@ export function useAudioPlayer({ settings, bookSettings, progress, onProgress, s
   const toggleRef = useRef<() => void>(() => undefined);
   const prevRef = useRef<() => void>(() => undefined);
   const nextRef = useRef<() => void>(() => undefined);
-  const seekByRef = useRef<(delta: number) => void>(() => undefined);
   const seekToRef = useRef<(seconds: number) => void>(() => undefined);
   // 部分 WebView 需要等实际播放后才接受 setActionHandler，播放开始时再次安装动作处理器。
   const installMediaHandlersRef = useRef<(() => void) | null>(null);
@@ -271,7 +272,6 @@ export function useAudioPlayer({ settings, bookSettings, progress, onProgress, s
   const [timerEndsAt, setTimerEndsAt] = useState<number | null>(null);
   const [timerRemainingSec, setTimerRemainingSec] = useState<number | null>(null);
 
-  settingsRef.current = settings;
   bookSettingsRef.current = bookSettings;
   progressRef.current = progress;
   onProgressRef.current = onProgress;
@@ -330,22 +330,48 @@ export function useAudioPlayer({ settings, bookSettings, progress, onProgress, s
       return;
     }
     if (typeof MediaMetadata !== "undefined") {
+      const base = { title: tr.title, artist: q.bookTitle, album: "听书阁" };
+      const art = artworkDataUrl(q.bookId, q.bookTitle);
       try {
-        const art = artworkDataUrl(q.bookId, q.bookTitle);
         session.metadata = new MediaMetadata({
-          title: tr.title,
-          artist: q.bookTitle,
-          album: "听书阁",
+          ...base,
           artwork: art ? [{ src: art, sizes: "512x512", type: "image/png" }] : [],
         });
       } catch {
-        // 极少数 WebView 的 MediaMetadata 构造会失败：保留音频标题与页面标题兜底。
+        try {
+          // 个别内核对 dataURL 封面抛错时退回无封面元数据，至少保留集名 / 书名。
+          session.metadata = new MediaMetadata(base);
+        } catch {
+          // 极少数 WebView 的 MediaMetadata 构造会失败：保留音频标题与页面标题兜底。
+        }
       }
     }
     syncMediaPosition(true);
   }, [syncMediaPosition]);
   const applyMediaSessionRef = useRef(applyMediaSession);
   applyMediaSessionRef.current = applyMediaSession;
+
+  /**
+   * 重新向系统媒体控制写入当前曲目（元数据 / 动作处理器 / 播放状态 / 进度）。
+   * iOS 在锁屏、切后台、回到前台、页面恢复时会重新读取「正在播放」信息；这些时机主动重写一次，
+   * 避免锁屏媒体组件偶尔不显示。只要还有曲目，播放状态只写 playing / paused，
+   * 绝不写 none（iOS 把 none 当作会话结束，会直接移除锁屏与通知栏的媒体组件）。
+   */
+  const resyncMediaSession = useCallback(() => {
+    const q = queueRef.current;
+    const tr = q?.tracks[indexRef.current];
+    if (!q || !tr) return;
+    applyMediaSessionRef.current();
+    const session = getMediaSession();
+    if (!session) return;
+    try {
+      session.playbackState = isPlayingRef.current ? "playing" : "paused";
+    } catch {
+      // 忽略
+    }
+  }, []);
+  const resyncMediaSessionRef = useRef(resyncMediaSession);
+  resyncMediaSessionRef.current = resyncMediaSession;
 
   /** 保存当前播放会话快照（含定时绝对截止时间），供应用最小化 / 关闭后恢复播放与倒计时。 */
   const writeSnapshot = useCallback(() => {
@@ -502,7 +528,9 @@ export function useAudioPlayer({ settings, bookSettings, progress, onProgress, s
     audio.setAttribute("playsinline", "");
     audio.setAttribute("webkit-playsinline", "");
     audio.setAttribute("x5-playsinline", "true");
-    audio.style.cssText = "position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0;pointer-events:none;";
+    // 留在视口内的 1px 视觉隐藏元素（不再放到 left:-9999px 离屏位置）：WebKit 对离屏媒体元素可能降级处理，
+    // 导致 iOS 锁屏 / 控制中心偶发不显示“正在播放”组件。
+    audio.style.cssText = "position:fixed;left:0;bottom:0;width:1px;height:1px;opacity:0;pointer-events:none;z-index:-1;";
     audioRef.current = audio;
     if (typeof document !== "undefined" && document.body) document.body.appendChild(audio);
     // 调试 / 自动化验证句柄（不参与业务逻辑）：仅开发模式或带 ?debugAudio=1 打开时暴露。
@@ -688,22 +716,32 @@ export function useAudioPlayer({ settings, bookSettings, progress, onProgress, s
       if (document.visibilityState === "hidden") {
         persistLiveRef.current(false);
         writeSnapshotRef.current();
+        // 锁屏 / 切后台瞬间再向系统写入一次元数据与播放状态，避免系统读到空会话。
+        resyncMediaSessionRef.current();
         return;
       }
-      // 回到前台：后台计时器可能被节流，立即按绝对截止时间校正倒计时（到点则暂停）。
+      // 回到前台：iOS 回到前台后可能丢失“正在播放”组件，重新同步一次媒体会话。
+      resyncMediaSessionRef.current();
+      // 后台计时器可能被节流，立即按绝对截止时间校正倒计时（到点则暂停）。
       const endsAt = timerEndsAtRef.current;
       if (endsAt !== null) {
         if (Date.now() >= endsAt) expireTimerRef.current();
         else setTimerRemainingSec(Math.ceil((endsAt - Date.now()) / 1000));
       }
     };
+    // 页面从 bfcache / 后台恢复、窗口重新获得焦点时同样重写媒体会话（iOS 此时会重新读取“正在播放”信息）。
+    const handleMediaResume = () => resyncMediaSessionRef.current();
     window.addEventListener("pagehide", handlePageHide);
     window.addEventListener("beforeunload", handleBeforeUnload);
+    window.addEventListener("pageshow", handleMediaResume);
+    window.addEventListener("focus", handleMediaResume);
     document.addEventListener("visibilitychange", handleVisibility);
 
     return () => {
       window.removeEventListener("pagehide", handlePageHide);
       window.removeEventListener("beforeunload", handleBeforeUnload);
+      window.removeEventListener("pageshow", handleMediaResume);
+      window.removeEventListener("focus", handleMediaResume);
       document.removeEventListener("visibilitychange", handleVisibility);
       audio.removeEventListener("loadedmetadata", handleLoadedMetadata);
       audio.removeEventListener("timeupdate", handleTimeUpdate);
@@ -910,10 +948,9 @@ export function useAudioPlayer({ settings, bookSettings, progress, onProgress, s
   toggleRef.current = toggle;
   prevRef.current = prev;
   nextRef.current = next;
-  seekByRef.current = skipBy;
   seekToRef.current = seekTo;
 
-  // 注册系统媒体控制动作：锁屏 / 通知栏 / 耳机线控可播放暂停、切集、快进快退与拖动进度。
+  // 注册系统媒体控制动作：锁屏 / 通知栏 / 耳机线控可播放暂停、上一集 / 下一集与拖动进度（锁定屏按钮显示上一集 / 下一集）。
   useEffect(() => {
     const session = getMediaSession();
     const audio = audioRef.current;
@@ -946,10 +983,6 @@ export function useAudioPlayer({ settings, bookSettings, progress, onProgress, s
         // 个别浏览器不支持某个媒体动作，跳过即可。
       }
     };
-    const seekStep = () => {
-      const step = settingsRef.current.seekStepSec;
-      return Number.isFinite(step) && step > 0 ? step : 15;
-    };
     const install = () => {
       setHandler("play", () => {
         const a = audioRef.current;
@@ -961,8 +994,10 @@ export function useAudioPlayer({ settings, bookSettings, progress, onProgress, s
       });
       setHandler("previoustrack", () => prevRef.current());
       setHandler("nexttrack", () => nextRef.current());
-      setHandler("seekbackward", (details) => seekByRef.current(-(details.seekOffset ?? seekStep())));
-      setHandler("seekforward", (details) => seekByRef.current(details.seekOffset ?? seekStep()));
+      // 注意：不要注册 seekbackward / seekforward。iOS 锁屏只要检测到这两个处理器就会显示
+      // “快退 / 快进几秒”按钮；只保留上一集 / 下一集，锁屏才会显示切集按钮。
+      setHandler("seekbackward", null);
+      setHandler("seekforward", null);
       setHandler("seekto", (details) => {
         if (typeof details.seekTime === "number" && Number.isFinite(details.seekTime)) seekToRef.current(details.seekTime);
       });
@@ -1127,19 +1162,29 @@ export function useAudioPlayer({ settings, bookSettings, progress, onProgress, s
     }
   }, [mediaBookId, mediaBookTitle, mediaTrackId, mediaTrackTitle, applyMediaSession]);
 
-  // 系统媒体控制播放状态与进度；每次起播时重新确认元数据（Android 通知在播放开始时创建）。
+  // 系统媒体控制播放状态与进度；每次起播时重新确认元数据（Android / iOS 通知与锁屏在播放开始时创建）。
+  // 关键：只要已有曲目，playbackState 只写 playing / paused，不因加载或缓冲（isLoading）写成 none——
+  // iOS 会把 none 当作会话结束并移除锁屏 / 控制中心的媒体组件，导致“锁屏有时不显示”。
   useEffect(() => {
     const session = getMediaSession();
     if (!session) return;
     if (!mediaTrackId) {
-      session.playbackState = "none";
+      try {
+        session.playbackState = "none";
+      } catch {
+        // 忽略
+      }
       return;
     }
-    session.playbackState = isPlaying ? "playing" : isLoading ? "none" : "paused";
+    try {
+      session.playbackState = isPlaying ? "playing" : "paused";
+    } catch {
+      // 忽略
+    }
     lastPositionSyncRef.current = 0;
     if (isPlaying) applyMediaSession();
     syncMediaPosition(true);
-  }, [isPlaying, isLoading, mediaTrackId, applyMediaSession, syncMediaPosition]);
+  }, [isPlaying, mediaTrackId, applyMediaSession, syncMediaPosition]);
 
   return {
     queue: activeQueue,

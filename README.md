@@ -15,7 +15,7 @@
 
 </div>
 
-一个原生（Native）飞牛 fnOS 应用：扫描你授权的书库目录，把**第一级文件夹作为书名**（书内子目录只读取音频、不参与归类），提供 iOS 系统风格的电脑与手机书架和播放器。支持**飞牛 NAS 授权登录**与**自定义账号（用户名 + 密码）**两种登录方式；**跳过头尾按每本书单独设置**（进度条上方按钮点开**最上层底部对齐弹窗**、用 0–600 秒**数字输入框**调整，互不影响）；支持**定时停止播放**（15 / 30 / 60 分钟，默认 30 分钟，后台继续倒计时，到点自动暂停）；**播放页下拉最小化**到迷你播放器；**播放历史**按账号逐本记录当前听到的集数与秒数（每本书只保留一条最新记录，不重复），点击记录直接从该书续播；**设置与用户管理取消弹窗、独立成页**（与书架同一套页面样式，手机端由底部标签栏直达）；**普通成员账号只读**，仅可浏览与播放、不能添加或移除书库目录；**关闭 / 重开应用可恢复播放与倒计时**；**主页固定不可拖动**，**开始播放后自动弹出播放页**；支持断点续听、倍速与快进快退；接入系统 Media Session（音频元素挂载到页面、页面标题同步为「集名 · 书名」兜底，锁屏 / 通知栏 / 系统媒体面板展示书名、集名、封面并可控制播放）；默认不保存音乐缓存并自动清理应用缓存。除飞牛桌面 / 手机 App / 统一网关外，安装后也可在浏览器直接访问**独立 HTTP 端口**（`http://<NAS 地址>:5001/`，自动跳转 `/app/audiobook/`，使用自定义账号登录）。
+一个原生（Native）飞牛 fnOS 应用：扫描你授权的书库目录，把**第一级文件夹作为书名**（书内子目录只读取音频、不参与归类），提供 iOS 系统风格的电脑与手机书架和播放器。支持**飞牛 NAS 授权登录**与**自定义账号（用户名 + 密码）**两种登录方式；**跳过头尾按每本书单独设置**（进度条上方按钮点开**最上层底部对齐弹窗**、用 0–600 秒**数字输入框**调整，互不影响）；支持**定时停止播放**（15 / 30 / 60 分钟，默认 30 分钟，后台继续倒计时，到点自动暂停）；**播放页下拉最小化**到迷你播放器；**播放历史**按账号逐本记录当前听到的集数与秒数（每本书只保留一条最新记录，不重复），点击记录直接从该书续播；**设置与用户管理取消弹窗、独立成页**（与书架同一套页面样式，手机端由底部标签栏直达）；**普通成员账号只读**，仅可浏览与播放、不能添加或移除书库目录；**关闭 / 重开应用可恢复播放与倒计时**；**主页固定不可拖动**，**开始播放后自动弹出播放页**；支持断点续听、倍速与快进快退；接入系统 Media Session（音频元素挂载到页面、页面标题同步为「集名 · 书名」兜底，锁屏 / 通知栏 / 系统媒体面板展示书名、集名、封面，锁屏按钮为上一集 / 下一集并可控制播放，iOS 锁屏「正在播放」组件稳定显示）；默认不保存音乐缓存并自动清理应用缓存。除飞牛桌面 / 手机 App / 统一网关外，安装后也可在浏览器直接访问**独立 HTTP 端口**（`http://<NAS 地址>:5001/`，自动跳转 `/app/audiobook/`，使用自定义账号登录）。
 
 <table width="100%">
   <thead>
@@ -203,8 +203,10 @@
 - **关闭 / 重开恢复播放与倒计时**：`useAudioPlayer` 在播放、暂停、切集、定时变化、`timeupdate`（约 2s）、`visibilitychange hidden`、`pagehide`、`beforeunload` 时把最小播放快照（`audiobook:playback:<mode>:<uid>`）写入 localStorage；书库加载完成后自动恢复队列 / 曲目 / 位置 / 倍速 / 定时。定时在关闭期间已到期则不自动续播；浏览器自动播放策略拦截时停在原位置等待点击播放。应用缓存清理通过 `keepPlaybackSession` 保留该快照，退出登录 / 会话失效清除。
 - **播放历史**：每本书只保留一条最新记录（按账号保存），记录当前听到的曲目、集数、位置、时长与是否听完；同一本书再次起播、切集或听完重播时由服务端原地更新同一条记录并移到最前，不新增重复记录（历史文件加载时也会按 `bookId` 合并旧数据）。保存合并为单一保存点：约每 8 秒、切集、暂停、听完、`pagehide / visibilitychange` 时通过同一队列同时提交进度与历史（失败按 2s → 6s 退避重试，恢复联网或回到前台立即重试，登录失效回到登录页，历史记录被清理时自动重建）。历史页每本书一行，展示集数、秒数与进度条，当前播放的书以三态区分（**正在播放** / 已暂停 / 已听完），不在当前书库的置底弱化；点击即从该记录起播并展开播放页；页面不提供删除单条与清空功能（服务端历史接口仅保留查询 / 新建更新 / 更新进度）。
 - **设置与用户管理独立成页（取消弹窗）**：设置不再是弹窗 —— 桌面端由侧边栏「设置 / 账号卡片」、手机端由底部标签栏「设置」进入与书架同款的内容页面（`.content` 内 `.settings-page` 分组列表），含「播放」「书库目录」「用户」「账号与缓存」及底部保存栏；退出登录 / 移除书库目录为行内二次确认；管理员在设置页点「用户管理」进入独立的用户管理页（新增 / 编辑用户为同页内二级表单，顶部返回按钮回列表，顶栏返回按钮回设置；普通成员看不到入口与页面）。**弹窗组件 `SettingsDialog` / `UserManagerDialog` 已删除**；手机端 320 / 360 / 390 宽下无横向溢出。
-- **播放内核升级与系统媒体控制兼容**：高频进度（`currentTime / duration`）改用外部可变 store + `useSyncExternalStore` 只驱动进度文字，不再每秒重渲染整棵 `App`（列表 / 卡片 / 详情 / 历史行均 `memo`）；接入 `navigator.mediaSession`（`MediaMetadata` 书名 / 集名 / 512px 封面，`playbackState`、`setPositionState` 与播放 / 暂停 / 上下一集 / 快退快进 / 拖动 / 停止动作）。**兼容增强**：音频元素带 `playsinline` 挂到页面 DOM 中（视觉隐藏），并在载入元数据 / 实际起播 / 切集时重复写入元数据、重新安装动作处理器（Android 通知在起播时创建）；`audio.title` 与 `document.title` 同步为「集名 · 书名」，作为不支持 Media Session 元数据的宿主（iOS WKWebView / 旧 WebView / 部分 App 内嵌浏览器）的“正在播放”标题兜底；同时监听 `MediaPlayPause / MediaTrackNext / MediaTrackPrevious / MediaStop` 键盘事件，供以键盘事件转发媒体键的宿主使用。全屏播放页与底部选项面板加入焦点陷阱（打开聚焦、Tab 循环、Esc 关闭并还原焦点），背景区域设为 `inert`；底部标签栏文字提升至 11px 并提高非激活项对比度。
+- **播放内核升级与系统媒体控制兼容**：高频进度（`currentTime / duration`）改用外部可变 store + `useSyncExternalStore` 只驱动进度文字，不再每秒重渲染整棵 `App`（列表 / 卡片 / 详情 / 历史行均 `memo`）；接入 `navigator.mediaSession`（`MediaMetadata` 书名 / 集名 / 512px 封面，`playbackState`、`setPositionState` 与播放 / 暂停 / 上一集 / 下一集 / 拖动 / 停止动作）。**兼容增强**：音频元素带 `playsinline` 挂到页面 DOM 中（视觉隐藏），并在载入元数据 / 实际起播 / 切集时重复写入元数据、重新安装动作处理器（Android 通知在起播时创建）；`audio.title` 与 `document.title` 同步为「集名 · 书名」，作为不支持 Media Session 元数据的宿主（iOS WKWebView / 旧 WebView / 部分 App 内嵌浏览器）的“正在播放”标题兜底；同时监听 `MediaPlayPause / MediaTrackNext / MediaTrackPrevious / MediaStop` 键盘事件，供以键盘事件转发媒体键的宿主使用。全屏播放页与底部选项面板加入焦点陷阱（打开聚焦、Tab 循环、Esc 关闭并还原焦点），背景区域设为 `inert`；底部标签栏文字提升至 11px 并提高非激活项对比度。
+- **锁屏上一集 / 下一集与 iOS 锁屏组件稳定（第十三轮）**：系统媒体控制不再注册 `seekbackward / seekforward`（iOS 锁屏它们会变成「快退 / 快进几秒」按钮），改为上一集 / 下一集按钮（复用页面 `prev / next`，锁屏进度条仍可拖动）；同时修复 **iPhone 锁屏有时不显示媒体播放组件**：只要已有曲目，`playbackState` 只写 `playing / paused`，加载、缓冲、切集与章节自动连播时不再写 `none`（iOS 把 `none` 当作会话结束并移除锁屏 / 控制中心组件）；在锁屏、回到前台、页面恢复、窗口重新聚焦时主动重写元数据 / 动作处理器 / 播放状态 / 进度；`<audio>` 改为视口内 1px 视觉隐藏（不再离屏定位），`MediaMetadata` 带封面构造失败时退回无封面元数据。
 - **未添加书库引导页修复**：引导步骤改为「序号 + 正文块」两列（正文内联 `<code>` 不再被 flex 拆成多个列项），标题 / 说明 / 步骤在 320 / 360 / 390 宽均正常换行且无横向溢出；移动端紧凑化插画与间距，390×844 一屏完整显示（无需滚动即可看到「添加书库」）；空库时内容区只保留底部标签栏避让，页面不能横向拖动，也不能拖动主页外壳。
+- **播放页封面自动缩小、操作区优先**：播放页（桌面右侧播放面板 / 手机全屏播放页）改为满高弹性布局，除封面区外的标题、倍速 / 跳过头尾 / 定时、进度条与播放控制都不可压缩，剩余高度全部由封面吸收；封面高度取「可用高度」与「112–228px（随视口高度自适应）」的较小值（上限由旧版桌面 259px / 手机约 333px 收至 228px，约 171×228），并按 3:4 比例反推宽度、首字随封面等比缩放。因此**不管屏幕分辨率如何，所有功能操作区始终完整显示在首屏**，小屏 / 横屏 / 矮窗口下封面会继续动态缩小（横屏时甚至缩到几乎不可见，仍优先保留操作区）。
 - **服务端缓存与孤立数据清理**：音频流解析结果按 `(请求账号, 书库来源身份, 语言, trackId)` 缓存 10 秒（短于 15 秒书库快照，授权移除 / 用户删除时同步失效）；刷新书库时及定时维护时清理超过 30 天且书籍已不在当前书库中的孤立播放进度、按书跳过设置与播放历史（书库为空或暂无快照时跳过，避免误删）。
 - **移动端布局优化**：手机端底部常驻毛玻璃标签栏（书架 / 播放历史 / 设置，三项等宽、拇指一键直达；播放历史带记录数角标；手机端顶栏不再放历史与设置图标，历史页也隐藏冗余返回箭头，只留标题）；迷你播放器浮在标签栏上方，内容底部留白同步避让；手机顶栏两行制（标题 + 刷新 / 整行搜索，约 94px 高；详情页只保留返回与压缩标题，超长书名省略）；历史页为每本书一行的简洁列表；「继续收听」在手机上为紧凑横卡（进度说明单行省略 + 按钮不换行）；全屏播放页改为纵向弹性布局，封面区域吸收余量，进度条与播放控制沉到底部拇指区，320×568 / 360×640 短屏也能一屏完整显示；底部安全区与迷你播放器留白同步收紧。
 - **iOS 系统风格界面**：系统字体与系统色、大标题、内嵌分组设置列表、底部抽屉式设置、毛玻璃导航 / 迷你播放器、圆角渐变封面、胶囊按钮与分组卡片；自动跟随宿主或系统深浅色。
@@ -226,14 +228,14 @@ pnpm install                     # 安装 workspace 依赖（仅构建期需要�
 pnpm run build                   # 构建前后端 + 组装 + 打包 → 生成 audiobook.fpk
 pnpm run preview:local           # 无需 fnOS：生成示例书库并预览 http://localhost:5001/（自动跳到 /app/audiobook/）
 pnpm run test:smoke              # 另开终端：40 项接口集成检查（含独立端口 / 双监听 / 身份头隔离 / Cookie 隔离 / 孤立数据清理）
-pnpm run test:e2e                # 另开终端（需已构建）：手机端 390 / 360 / 320 宽无头浏览器端到端验证（7 项，含未添加书库引导页）
+pnpm run test:e2e                # 另开终端（需已构建）：手机端 390 / 360 / 320 宽无头浏览器端到端验证（9 项，含未添加书库引导页、播放页封面动态收缩与操作区首屏可见、锁屏只提供上一集 / 下一集且切集缓冲不置 none）
 ```
 
 打开预览地址后看到登录页。本地开发模式带模拟 NAS 身份，默认选中「NAS 授权登录」标签：点击「使用 NAS 账号登录」即可；如需自定义账号，切到「自定义账号登录」标签输入用户名 / 密码（本地开发模式默认管理员为 `dev`，可在「设置 → 用户管理」创建自定义账号后切换登录）。
 
 安装到飞牛 fnOS：把 `audiobook.fpk` 传到设备，在应用中心「手动安装」选择它，或执行 `appcenter-cli install-fpk audiobook.fpk`；从桌面打开「听书阁」→ 登录（NAS 授权或自定义账号）→「添加书库」选择有声书目录即可。之后也可在任意局域网浏览器打开 `http://<NAS 地址>:5001/`（自动跳转到 `/app/audiobook/`），用管理员创建的自定义账号登录使用。
 
-> 当前仓库中的 `audiobook.fpk` 由 `fnpack build --nosign` 生成（509.9 KB），仅用于本地调试，不能上架；正式发布请配置开发者证书后执行 `FNPACK_SIGN=1 pnpm run build`。
+> 当前仓库中的 `audiobook.fpk` 由 `fnpack build --nosign` 生成（510.0 KB），仅用于本地调试，不能上架；正式发布请配置开发者证书后执行 `FNPACK_SIGN=1 pnpm run build`。
 
 ## 文档导航
 
@@ -247,15 +249,15 @@ pnpm run test:e2e                # 另开终端（需已构建）：手机端 39
   <tbody>
     <tr>
       <td width="15%" align="left"><a href="docs/设计文档.md">设计文档</a></td>
-      <td width="85%" align="left">需求与目标、总体架构、十轮迭代变更（含第十轮：设置独立成页 / Media Session / 保存合并 / 渲染与焦点优化 / 服务端缓存与孤立清理）、fnOS 规范落地、数据模型（进度 / 全局设置 / 按书跳过设置 / 自定义用户 / 会话 / 播放会话快照）、一级目录成书的扫描归类、双登录与会话、双监听与信任边界、HTTP 接口与 Range、前端组件、选项行与播放状态机（含底部数字输入跳过头尾、后台定时与下拉最小化、关闭恢复）、授权兜底、iOS 风格与固定布局、缓存清理与安全设计、已知限制</td>
+      <td width="85%" align="left">需求与目标、总体架构、十三轮迭代变更（含第十轮：设置独立成页 / Media Session / 保存合并 / 渲染与焦点优化 / 服务端缓存与孤立清理；第十一轮：空库引导页与系统媒体控制兼容；第十二轮：播放页封面缩小并随分辨率动态收缩、操作区优先；第十三轮：锁屏上一集 / 下一集按钮、iOS 锁屏媒体组件稳定显示）、fnOS 规范落地、数据模型（进度 / 全局设置 / 按书跳过设置 / 自定义用户 / 会话 / 播放会话快照）、一级目录成书的扫描归类、双登录与会话、双监听与信任边界、HTTP 接口与 Range、前端组件、选项行与播放状态机（含底部数字输入跳过头尾、后台定时与下拉最小化、关闭恢复）、授权兜底、iOS 风格与固定布局、缓存清理与安全设计、已知限制</td>
     </tr>
     <tr>
       <td width="15%" align="left"><a href="docs/开发文档.md">开发文档</a></td>
-      <td width="85%" align="left">开发环境（pnpm）、源码结构（含 <code>usePlaybackSync / usePlaybackRestore / useSessionWatch / useFocusTrap / retryQueue / SettingsView / UsersView / MiniPlayer</code>）、本地开发命令与 pnpm 约定、编码约定、扩展指引、十轮开发过程记录、全部执行命令清单、问题与修复、参考资料</td>
+      <td width="85%" align="left">开发环境（pnpm）、源码结构（含 <code>usePlaybackSync / usePlaybackRestore / useSessionWatch / useFocusTrap / retryQueue / SettingsView / UsersView / MiniPlayer</code>）、本地开发命令与 pnpm 约定、编码约定、扩展指引、十三轮开发过程记录、全部执行命令清单、问题与修复、参考资料</td>
     </tr>
     <tr>
       <td width="15%" align="left"><a href="docs/测试文档.md">测试文档</a></td>
-      <td width="85%" align="left">测试策略、测试数据、40 项冒烟断言（含孤立数据清理）、手机端 7 项端到端断言（未添加书库引导页 / 底部标签栏 / 历史三态 / 设置独立成页 / 普通成员只读）、50 项第八轮端到端实测与前几轮记录、缓存与账号专项、结果汇总、真机验收用例、缺陷记录、22 张截图清单</td>
+      <td width="85%" align="left">测试策略、测试数据、40 项冒烟断言（含孤立数据清理）、手机端 9 项端到端断言（未添加书库引导页 / 底部标签栏 / 历史三态 / 设置独立成页 / 锁屏上一集·下一集与 iOS 组件稳定 / 播放页封面动态收缩与操作区首屏可见 / 普通成员只读）、50 项第八轮端到端实测与前几轮记录、缓存与账号专项、结果汇总、真机验收用例、缺陷记录、22 张截图清单</td>
     </tr>
     <tr>
       <td width="15%" align="left"><a href="docs/部署文档.md">部署文档</a></td>
@@ -272,12 +274,12 @@ audiobook-app/
 ├── audiobook/        # 飞牛 fnOS 应用包源目录（manifest、config、cmd 生命周期脚本、ui 图标、server 构建目录）
 ├── backend/          # 后端 TypeScript（零运行时依赖）：server / service / library / trimApi / userStore / auth / localUsers / validation
 ├── frontend/         # 前端 React 18 + TypeScript + Vite（index.html、callback.html、src/，含 cache.ts、playbackSession.ts、retryQueue.ts、usePlaybackSync / usePlaybackRestore / useSessionWatch / useFocusTrap、SettingsView / UsersView / MiniPlayer）
-├── scripts/          # build-combined / smoke-test（40 项）/ e2e-mobile（7 项）/ preview-local / make-demo-library
+├── scripts/          # build-combined / smoke-test（40 项）/ e2e-mobile（9 项）/ preview-local / make-demo-library
 ├── tools/            # fnpack 1.3.4（Windows）、icon-src/ 初版图标、icon-src-v2/ 新图标源与处理产物
 ├── docs/             # 设计 / 开发 / 测试 / 部署文档与 screenshots/（22 张截图）
 ├── demo-library/     # 示例书库（5 个一级书名文件夹 / 19 集合成 WAV，含书内子目录示例）
 ├── LICENSE           # 开源协议（Apache License 2.0）
-└── audiobook.fpk     # 构建产物：本地调试包（509.9 KB）
+└── audiobook.fpk     # 构建产物：本地调试包（510.0 KB）
 ```
 
 更详细的目录与模块说明见[开发文档 §2](docs/开发文档.md#2-源码结构)与[设计文档 §5](docs/设计文档.md#5-后端设计)。
@@ -302,7 +304,7 @@ audiobook-app/
     </tr>
     <tr>
       <td width="22%" align="left">手机端端到端 <code>pnpm run test:e2e</code>（当前构建）</td>
-      <td width="78%" align="left"><strong>7 / 7 项通过</strong>：① 未添加书库引导页：3 条步骤正文块正确排在序号右侧、320 / 360 / 390 宽无横向溢出、390 宽一屏显示无需拖动；② 底部标签栏（书架 / 播放历史 / 设置）常显、贴底、文字 ≥ 11px、无横向溢出；③ 点击播放自动展开全屏播放页，同步 Media Session（<code>playing</code>、集名 / 书名 / <code>album=听书阁</code>、512px PNG 封面），<strong><code>audio</code> 元素已挂载 DOM 且 <code>title</code> 为「集名 · 书名」、<code>document.title</code> 同步为「集名 · 书名 · 听书阁」</strong>，Esc 收起后迷你播放器贴在标签栏上方；④ 历史页每书一条且显示「正在播放」、点击记录展开播放页继续播放、无删除 / 清空入口；⑤ 设置页在 390 / 360 / 320 宽为独立页面（与内容区同宽、无任何 <code>.modal</code> / 弹窗 / 对话框）；⑥ 书架 / 历史 / 设置三页在 360 / 320 宽均不横向溢出；⑦ 普通成员只读且书架与设置页均无添加 / 移除书库入口、无用户管理入口、可正常播放与查看历史 / 设置</td>
+      <td width="78%" align="left"><strong>9 / 9 项通过</strong>：① 未添加书库引导页：3 条步骤正文块正确排在序号右侧、320 / 360 / 390 宽无横向溢出、390 宽一屏显示无需拖动；② 底部标签栏（书架 / 播放历史 / 设置）常显、贴底、文字 ≥ 11px、无横向溢出；③ 点击播放自动展开全屏播放页，同步 Media Session（<code>playing</code>、集名 / 书名 / <code>album=听书阁</code>、512px PNG 封面），<strong><code>audio</code> 元素已挂载 DOM 且 <code>title</code> 为「集名 · 书名」、<code>document.title</code> 同步为「集名 · 书名 · 听书阁」</strong>，Esc 收起后迷你播放器贴在标签栏上方；④ <strong>锁屏 / 系统媒体控制</strong>：回到前台（<code>pageshow</code> / <code>focus</code>）重新写入元数据与 <code>playing</code>、同步进度，只注册 <code>play / pause / previoustrack / nexttrack / seekto</code>、不注册 <code>seekbackward / seekforward</code>（锁屏显示上一集 / 下一集），调用 <code>nexttrack</code> / <code>previoustrack</code> 真实切换上下集并更新元数据，自动连播与缓冲（<code>ended</code> / <code>waiting</code>）全过程 <code>playbackState</code> 不出现 <code>none</code>；⑤ 历史页每书一条且显示「正在播放」、点击记录展开播放页继续播放、无删除 / 清空入口；⑥ 设置页在 390 / 360 / 320 宽为独立页面（与内容区同宽、无任何 <code>.modal</code> / 弹窗 / 对话框）；⑦ <strong>播放页封面随分辨率动态收缩、操作区始终在首屏</strong>：手机 390×844 / 360×640 / 320×568 播放页恰好等于视口且无需滚动，封面高度 219 / 166 / 148px 依次递减并保持 3:4、首字等比缩小，横屏 844×390 与桌面 1440×620 / 1200×520 同样操作区完整可见；⑧ 书架 / 历史 / 设置三页在 360 / 320 宽均不横向溢出；⑨ 普通成员只读且书架与设置页均无添加 / 移除书库入口、无用户管理入口、可正常播放与查看历史 / 设置</td>
     </tr>
     <tr>
       <td width="22%" align="left">无头 Chrome 端到端（第八轮回归记录）</td>
@@ -310,7 +312,7 @@ audiobook-app/
     </tr>
     <tr>
       <td width="22%" align="left">构建产物</td>
-      <td width="78%" align="left">运行目录 595.8 KB，<code>audiobook.fpk</code> 509.9 KB（<code>--nosign</code> 调试包）；前端 <code>main-*.css 58.48 kB</code>、<code>main-*.js 241.17 kB</code></td>
+      <td width="78%" align="left">运行目录 596.0 KB，<code>audiobook.fpk</code> 510.0 KB（<code>--nosign</code> 调试包）；前端 <code>main-*.css 58.45 kB</code>、<code>main-*.js 241.40 kB</code></td>
     </tr>
     <tr>
       <td width="22%" align="left">飞牛 fnOS 真机</td>
@@ -319,7 +321,7 @@ audiobook-app/
   </tbody>
 </table>
 
-已知限制：`m4b` 按整文件单集处理（不解析章节）；`ogg / opus / flac` 等解码依赖宿主 WebView；单书库最多扫描 20000 个音频，书内子目录最多向下 8 层；只有授权根目录的第一级文件夹会成书，根目录散落音频不参与归类；每本书只记录一个续听位置；**关闭浏览器标签页 / 销毁 WebView 由 fnOS 或浏览器控制，应用无法把系统关闭动作改为“最小化窗口”**——窗口最小化 / 切后台时音频与定时继续运行，真正关闭后重新打开会按播放快照恢复（浏览器拦截自动播放时停在原位等待点击，定时在关闭期间已到期则不续播）；定时与播放恢复快照仅存于当前浏览器 `localStorage`，退出登录或会话失效即清除；**系统媒体控制（锁屏 / 通知栏媒体卡片 / 系统媒体键）**：浏览器（Chrome / Edge / Safari）、iOS 飞牛 App 的 WKWebView（支持 Media Session 透传）由网页侧直接生效；Android 飞牛 App 的系统 WebView 没有 `navigator.mediaSession` 实现，网页侧已提供挂载音频、媒体元数据、`document.title` / `audio.title` 与媒体键键盘事件兜底，但**通知栏媒体卡片与系统媒体键仍需宿主 App 接入原生 MediaSession / JS 桥接**（纯网页无法在 Android WebView 中创建系统媒体会话）——这一项需飞牛 App 侧配合；自定义账号共享创建者书库目录，不提供自行注册、找回密码或第三方登录；**独立端口 `5001` 仅支持自定义账号登录**（不经过网关，无法使用 NAS 授权登录），且默认明文 HTTP，建议仅在可信局域网使用或前置 HTTPS 反代；会话 Cookie 未加 `Secure` 以兼容局域网 HTTP，HTTPS 由统一网关提供。
+已知限制：`m4b` 按整文件单集处理（不解析章节）；`ogg / opus / flac` 等解码依赖宿主 WebView；单书库最多扫描 20000 个音频，书内子目录最多向下 8 层；只有授权根目录的第一级文件夹会成书，根目录散落音频不参与归类；每本书只记录一个续听位置；**关闭浏览器标签页 / 销毁 WebView 由 fnOS 或浏览器控制，应用无法把系统关闭动作改为“最小化窗口”**——窗口最小化 / 切后台时音频与定时继续运行，真正关闭后重新打开会按播放快照恢复（浏览器拦截自动播放时停在原位等待点击，定时在关闭期间已到期则不续播）；定时与播放恢复快照仅存于当前浏览器 `localStorage`，退出登录或会话失效即清除；**系统媒体控制（锁屏 / 通知栏媒体卡片 / 系统媒体键）**：浏览器（Chrome / Edge / Safari）、iOS 飞牛 App 的 WKWebView（支持 Media Session 透传）由网页侧直接生效，锁屏按钮为上一集 / 下一集（进度条可拖动），且已针对 iPhone 锁屏偶发不显示媒体组件做了防护（加载 / 缓冲 / 切集 / 连播不写 <code>none</code>、锁屏与回前台重写元数据、音频元素保留在视口内）；若 iPhone 系统级“正在播放”仍不出现，还取决于宿主 App 的音频会话类别（需为播放类别且允许后台音频），这属于宿主能力边界；Android 飞牛 App 的系统 WebView 没有 `navigator.mediaSession` 实现，网页侧已提供挂载音频、媒体元数据、`document.title` / `audio.title` 与媒体键键盘事件兜底，但**通知栏媒体卡片与系统媒体键仍需宿主 App 接入原生 MediaSession / JS 桥接**（纯网页无法在 Android WebView 中创建系统媒体会话）——这一项需飞牛 App 侧配合；自定义账号共享创建者书库目录，不提供自行注册、找回密码或第三方登录；**独立端口 `5001` 仅支持自定义账号登录**（不经过网关，无法使用 NAS 授权登录），且默认明文 HTTP，建议仅在可信局域网使用或前置 HTTPS 反代；会话 Cookie 未加 `Secure` 以兼容局域网 HTTP，HTTPS 由统一网关提供。
 
 ## 参考文档
 
