@@ -251,6 +251,8 @@ export function useAudioPlayer({ settings, bookSettings, progress, onProgress, s
   const timerEndsAtRef = useRef<number | null>(null);
   const lastSnapshotSaveRef = useRef(0);
   const sessionFinishedRef = useRef(false);
+  /** 暂停期间拖动过进度：页面隐藏 / 关闭时仍需补存一次（播放中的位置则在页面隐藏时直接保存）。 */
+  const pausedSeekDirtyRef = useRef(false);
   const timeStoreRef = useRef<MutableTimeStore | null>(null);
   if (!timeStoreRef.current) timeStoreRef.current = createTimeStore();
   const timeStore = timeStoreRef.current;
@@ -464,6 +466,7 @@ export function useAudioPlayer({ settings, bookSettings, progress, onProgress, s
       loadedTrackIdRef.current = nextTrack.id;
       switchingRef.current = true;
       tailGuardRef.current = false;
+      pausedSeekDirtyRef.current = false;
       sessionFinishedRef.current = false;
       lastSnapshotSaveRef.current = Date.now();
       pendingRef.current = { autoplay: options.autoplay, startAt: options.startAt ?? null };
@@ -477,6 +480,12 @@ export function useAudioPlayer({ settings, bookSettings, progress, onProgress, s
       audio.src = streamUrl(nextTrack.id);
       audio.load();
       audio.playbackRate = rateRef.current;
+      // 起播 / 切集时立即保存一次新曲目的起始位置（未听完）：进度与历史不必等到下一个 8 秒保存点，
+      // “听完后从播放器重播”也能立刻把历史与续听进度从“已听完”恢复为未听完。
+      // 同一集重播（如听完重播）沿用已知时长，避免历史页短暂显示为 00:00 / 未知时长。
+      const previous = progressRef.current?.books[q.bookId];
+      const knownDuration = previous && previous.trackId === nextTrack.id && previous.duration > 0 ? previous.duration : 0;
+      saveRecord(q.bookId, nextTrack.id, index + 1, options.startAt ?? 0, knownDuration, false);
     },
     [saveRecord],
   );
@@ -667,7 +676,10 @@ export function useAudioPlayer({ settings, bookSettings, progress, onProgress, s
       // 切换音源过程中的 pause、或尚未加载出新音源（readyState 为 0）时不保存旧位置。
       if (switchingRef.current || audio.readyState === 0) return;
       // 自然播放结束由 ended 处理，这里保存暂停位置。
-      if (!audio.ended) persistLiveRef.current(false);
+      if (!audio.ended) {
+        pausedSeekDirtyRef.current = false;
+        persistLiveRef.current(false);
+      }
       writeSnapshotRef.current();
     };
 
@@ -704,17 +716,27 @@ export function useAudioPlayer({ settings, bookSettings, progress, onProgress, s
     audio.addEventListener("error", handleError);
     audio.addEventListener("ratechange", handleRateChange);
 
+    // 仅在确实处于播放状态（或暂停期间拖动过进度）时补存进度：暂停 / 听完 / 切集等状态变化已各自触发过保存，
+    // 页面隐藏时若已暂停且无改动再提交一次只会产生多余写入（也可能在账号切换瞬间把旧进度写进新账号）。
+    const persistIfPlaying = () => {
+      const audio = audioRef.current;
+      if (!audio) return;
+      if (!audio.paused || pausedSeekDirtyRef.current) {
+        pausedSeekDirtyRef.current = false;
+        persistLiveRef.current(false);
+      }
+    };
     const handlePageHide = () => {
-      persistLiveRef.current(false);
+      persistIfPlaying();
       writeSnapshotRef.current();
     };
     const handleBeforeUnload = () => {
-      persistLiveRef.current(false);
+      persistIfPlaying();
       writeSnapshotRef.current();
     };
     const handleVisibility = () => {
       if (document.visibilityState === "hidden") {
-        persistLiveRef.current(false);
+        persistIfPlaying();
         writeSnapshotRef.current();
         // 锁屏 / 切后台瞬间再向系统写入一次元数据与播放状态，避免系统读到空会话。
         resyncMediaSessionRef.current();
@@ -841,6 +863,8 @@ export function useAudioPlayer({ settings, bookSettings, progress, onProgress, s
     lastTickSaveRef.current = Date.now();
     goToTrack(index, { autoplay: true, startAt });
     const chosen = tracks[index]!;
+    const prior = progressRef.current?.books[book.id];
+    const knownDuration = prior && prior.trackId === chosen.id && prior.duration > 0 ? prior.duration : 0;
     return {
       bookId: book.id,
       bookTitle: book.title,
@@ -848,7 +872,7 @@ export function useAudioPlayer({ settings, bookSettings, progress, onProgress, s
       trackTitle: chosen.title,
       trackIndex: index + 1,
       position: startAt ?? 0,
-      duration: 0,
+      duration: knownDuration,
     };
   }, [goToTrack]);
 
@@ -886,6 +910,7 @@ export function useAudioPlayer({ settings, bookSettings, progress, onProgress, s
     try {
       audio.currentTime = target;
       timeStore.setTime(target);
+      if (audio.paused) pausedSeekDirtyRef.current = true;
       syncMediaPosition(true);
     } catch {
       // 元数据尚未就绪时忽略本次拖动。
@@ -1114,6 +1139,7 @@ export function useAudioPlayer({ settings, bookSettings, progress, onProgress, s
     setTimerRemainingSec(null);
     switchingRef.current = true;
     tailGuardRef.current = false;
+    pausedSeekDirtyRef.current = false;
     loadedTrackIdRef.current = null;
     queueRef.current = null;
     indexRef.current = 0;

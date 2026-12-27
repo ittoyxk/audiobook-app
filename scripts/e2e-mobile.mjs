@@ -7,7 +7,8 @@
  *    未添加书库时的引导页布局与防拖动、自定义普通成员只读且不出现任何“添加书库”入口、
  *    系统媒体会话（Media Session / 挂载 audio / 页面标题兜底 / 512px 封面 / 锁屏只提供上一集·下一集、
  *    切集与缓冲期间不置 none、回到前台重新同步元数据）、
- *    播放页封面随分辨率动态缩小且全部操作区始终在首屏。
+ *    播放页封面随分辨率动态缩小且全部操作区始终在首屏、
+ *    宽屏 / 窗口最大化后全屏播放页卸载且常驻播放面板无 inert、真实鼠标点击播放 / 暂停生效。
  *
  * 运行：pnpm run test:e2e（需先 pnpm run build 或 build:backend + build:frontend）
  * 可选环境变量：E2E_PORT（默认 5189）、CHROME_PATH、E2E_SHOTS_DIR（输出关键截图目录）
@@ -210,6 +211,11 @@ async function click(selector, index = 0) {
 async function pressEscape() {
   await send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27 });
   await send("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27 });
+}
+
+async function pressTab() {
+  await send("Input.dispatchKeyEvent", { type: "keyDown", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9, nativeVirtualKeyCode: 9 });
+  await send("Input.dispatchKeyEvent", { type: "keyUp", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9, nativeVirtualKeyCode: 9 });
 }
 
 const results = [];
@@ -696,8 +702,258 @@ try {
 
     // 恢复手机视口并收起播放页，回到书架，供后续检查使用
     await setViewport(390, 844);
+    await sleep(250);
+    assert.equal(
+      await evaluate(`!!document.querySelector(".player-sheet")`),
+      false,
+      "从宽屏缩回窄屏时不应自动弹出全屏播放页（仅开始播放动作触发自动展开）",
+    );
+    await click(".mini-player__open");
+    await waitUntil(`!!document.querySelector(".player-sheet")`, "从迷你播放器展开播放页");
     await click(".player__sheet-head .icon-btn");
     await waitUntil(`!document.querySelector(".player-sheet")`, "收起播放页");
+  });
+
+  await check("宽屏 / 窗口最大化：播放页隐藏后常驻播放面板不被 inert，播放暂停与全部操作按钮可真实点击", async () => {
+    await setViewport(390, 844);
+    // 窄屏播放中展开全屏播放页：复现“正在播放时把窗口最大化”的路径
+    if (await evaluate(`!document.querySelector(".player-sheet")`)) {
+      await click(".mini-player__open");
+      await waitUntil(`!!document.querySelector(".player-sheet")`, "窄屏展开播放页");
+    }
+    if (await evaluate(`window.__audiobookAudio?.paused`)) {
+      await click(".player-sheet .ctrl--main");
+      await waitUntil(`window.__audiobookAudio && !window.__audiobookAudio.paused`, "窄屏继续播放");
+    }
+
+    // 最大化到桌面宽屏（跨过 1180 / 1181 断点）
+    await send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false, screenWidth: 1440, screenHeight: 900 });
+    await send("Emulation.setTouchEmulationEnabled", { enabled: false });
+    await sleep(450);
+    await waitUntil(
+      `(() => { const s = document.querySelector(".player-sheet"); const d = document.querySelector(".player--dock"); if (s || !d) return false; const r = d.getBoundingClientRect(); return r.height > 0 && r.width > 0; })()`,
+      "最大化后全屏播放页卸载、常驻播放面板显示",
+    );
+    const dockState = await evaluate(`(() => {
+      const dock = document.querySelector(".player-dock");
+      const controls = [...document.querySelectorAll(".player--dock button, .player--dock input, .player--dock select")].filter((el) => {
+        const r = el.getBoundingClientRect();
+        const st = getComputedStyle(el);
+        return r.width > 0 && r.height > 0 && st.visibility !== "hidden" && st.display !== "none";
+      });
+      const blocked = [];
+      for (const el of controls) {
+        const r = el.getBoundingClientRect();
+        const top = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+        if (!top || (top !== el && !el.contains(top))) blocked.push(el.getAttribute("aria-label") || el.className || el.tagName);
+      }
+      return {
+        inertCount: document.querySelectorAll("[inert]").length,
+        dockInert: dock.hasAttribute("inert"),
+        sheetCount: document.querySelectorAll(".player-sheet").length,
+        controlCount: controls.length,
+        blocked,
+      };
+    })()`);
+    assert.equal(dockState.sheetCount, 0, "宽屏下不应残留全屏播放页");
+    assert.equal(dockState.dockInert, false, "常驻播放面板不应被设为 inert");
+    assert.equal(dockState.inertCount, 0, `宽屏下不应有 inert 元素：${JSON.stringify(dockState)}`);
+    assert.ok(dockState.controlCount >= 8, `常驻播放面板控件数量异常：${JSON.stringify(dockState)}`);
+    assert.deepEqual(dockState.blocked, [], `常驻播放面板控件被遮挡或不可命中：${JSON.stringify(dockState.blocked)}`);
+
+    // 用 CDP 真实鼠标事件点击（不走 el.click()；inert 只拦截真实指针事件）
+    const clickDockMain = async () => {
+      const point = await evaluate(`(() => {
+        const btn = document.querySelector(".player--dock .ctrl--main");
+        const r = btn.getBoundingClientRect();
+        return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2), label: btn.getAttribute("aria-label") };
+      })()`);
+      const hit = await evaluate(`(() => { const el = document.elementFromPoint(${point.x}, ${point.y}); return !!el && !!el.closest(".ctrl--main"); })()`);
+      assert.equal(hit, true, "播放 / 暂停按钮中心未被命中");
+      await send("Input.dispatchMouseEvent", { type: "mousePressed", x: point.x, y: point.y, button: "left", clickCount: 1 });
+      await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: point.x, y: point.y, button: "left", clickCount: 1 });
+      return point.label;
+    };
+    const firstLabel = await clickDockMain();
+    assert.equal(firstLabel, "暂停", "播放中主控按钮应为暂停");
+    await waitUntil(`window.__audiobookAudio && window.__audiobookAudio.paused`, "真实鼠标点击后暂停");
+    await waitUntil(`document.querySelector(".player--dock .ctrl--main")?.getAttribute("aria-label") === "播放"`, "主控按钮切为播放");
+    const secondLabel = await clickDockMain();
+    assert.equal(secondLabel, "播放");
+    await waitUntil(`window.__audiobookAudio && !window.__audiobookAudio.paused`, "真实鼠标点击后继续播放");
+
+    // 其余功能按钮（上一集 / 下一集 / 快退 / 快进 / 选项）中心点同样可直接命中
+    const actionPoints = await evaluate(`(() => {
+      const btns = [...document.querySelectorAll(".player--dock .player__controls button, .player--dock .player__options button")];
+      return btns.map((el) => {
+        const r = el.getBoundingClientRect();
+        return { label: el.getAttribute("aria-label") || el.textContent.trim(), x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+      }).filter((p) => p.x > 0 && p.y > 0);
+    })()`);
+    assert.ok(actionPoints.length >= 6, `操作按钮不足：${JSON.stringify(actionPoints)}`);
+    for (const p of actionPoints) {
+      const hit = await evaluate(`(() => { const el = document.elementFromPoint(${p.x}, ${p.y}); return !!el && el.closest("button") !== null; })()`);
+      assert.equal(hit, true, `按钮“${p.label}”被遮挡无法点击`);
+    }
+
+    // 先暂停，避免演示音频恰好播完自动连播而弹出新的全屏播放页
+    if (await evaluate(`window.__audiobookAudio && !window.__audiobookAudio.paused`)) {
+      await clickDockMain();
+      await waitUntil(`window.__audiobookAudio && window.__audiobookAudio.paused`, "缩回窄屏前暂停");
+    }
+    // 宽屏常驻面板的置顶浮层：缩回窄屏（≤1180px 面板被隐藏）时必须自动收起，
+    // 不能在窄屏上孤立悬浮并残留 .app inert 锁死整个页面
+    await evaluate(`(() => { const b = document.querySelector(".player--dock .pill-btn--timer"); b.focus(); b.click(); return true; })()`);
+    await waitUntil(`!!document.querySelector(".player-popover-layer .timer-editor")`, "宽屏常驻面板浮层打开");
+    assert.equal(await evaluate(`document.querySelector(".app").hasAttribute("inert")`), true, "浮层打开时应用主体应被设为 inert");
+    // 缩回窄屏：无残留 inert、浮层与全屏播放页均不出现，迷你播放器正常显示
+    await setViewport(390, 844);
+    await waitUntil(
+      `(() => { const m = document.querySelector(".mini-player"); return !!m && !document.querySelector("[inert]") && !document.querySelector(".app[inert]") && !document.querySelector(".player-sheet") && !document.querySelector(".player-popover-layer"); })()`,
+      "缩回窄屏后浮层自动收起、恢复迷你播放器且无 inert",
+    );
+  });
+
+  await check("全屏播放页内嵌设置浮层：Tab 只在浮层内循环，Esc / 点击遮罩只关闭浮层并归还焦点", async () => {
+    await click(".mini-player__open");
+    await waitUntil(`!!document.querySelector(".player-sheet")`, "展开全屏播放页");
+    await evaluate(`(() => { const b = document.querySelector(".player--sheet .pill-btn--timer"); b.focus(); b.click(); return true; })()`);
+    await waitUntil(`!!document.querySelector(".player-popover-layer .timer-editor")`, "定时浮层打开");
+    await sleep(150);
+    const snapshot = () =>
+      evaluate(`(() => {
+        const ae = document.activeElement;
+        const pop = document.querySelector(".player-popover-layer");
+        const sheet = document.querySelector(".player-sheet");
+        return {
+          active: ae ? (ae.className || ae.tagName) + "|" + (ae.textContent || "").trim() : "",
+          inPopover: !!(ae && pop && pop.contains(ae)),
+          popover: !!pop,
+          sheet: !!sheet,
+          appInert: document.querySelector(".app").hasAttribute("inert"),
+          inertCount: document.querySelectorAll("[inert]").length,
+        };
+      })()`);
+    const opened = await snapshot();
+    assert.equal(opened.active.startsWith("timer-option is-selected"), true, `浮层打开后应聚焦默认选项：${JSON.stringify(opened)}`);
+    assert.equal(opened.inPopover, true, "焦点应位于浮层内");
+    assert.equal(opened.appInert, true, "浮层打开时 .app 应被设为 inert");
+    await pressTab();
+    await sleep(100);
+    const tab1 = await snapshot();
+    await pressTab();
+    await sleep(100);
+    const tab2 = await snapshot();
+    assert.equal(tab1.inPopover, true, `Tab 后焦点仍在浮层内：${JSON.stringify(tab1)}`);
+    assert.equal(tab2.inPopover, true, `再次 Tab 后焦点仍在浮层内：${JSON.stringify(tab2)}`);
+    assert.notEqual(tab1.active, opened.active, "Tab 应能在浮层内移动到下一个控件（不能被外层播放页焦点陷阱卡死）");
+    assert.notEqual(tab2.active, tab1.active, "连续 Tab 应继续在浮层内移动");
+    // Esc 只关闭浮层：全屏播放页仍在、背景 inert 保留、焦点回到触发按钮
+    await pressEscape();
+    await sleep(250);
+    const closed = await snapshot();
+    assert.equal(closed.popover, false, "Esc 后浮层应关闭");
+    assert.equal(closed.sheet, true, "Esc 关闭浮层时不应同时关闭全屏播放页");
+    assert.equal(closed.appInert, false, "浮层关闭后应解除 .app 的 inert");
+    assert.ok(closed.inertCount >= 1, "全屏播放页打开期间背景区域应保持 inert");
+    assert.ok(closed.active.includes("pill-btn--timer"), `焦点应回到打开浮层的定时按钮：${JSON.stringify(closed.active)}`);
+    // 点击遮罩同样只关浮层
+    await evaluate(`(() => { const b = document.querySelector(".player--sheet .pill-btn--skip"); b.focus(); b.click(); return true; })()`);
+    await waitUntil(`!!document.querySelector(".player-popover-layer .skip-editor")`, "跳过头尾浮层打开");
+    await sleep(120);
+    await evaluate(`document.querySelector(".player-popover-backdrop").click()`);
+    await sleep(200);
+    const afterBackdrop = await snapshot();
+    assert.equal(afterBackdrop.popover, false, "点击遮罩应关闭浮层");
+    assert.equal(afterBackdrop.sheet, true, "点击遮罩不应关闭全屏播放页");
+    // 收起全屏播放页，供后续检查使用
+    await pressEscape();
+    await waitUntil(`!document.querySelector(".player-sheet")`, "关闭全屏播放页");
+  });
+
+  await check("已听完重播：详情页 / 播放器主按钮 / 历史记录三种入口都立即把历史与续听进度恢复为未听完", async () => {
+    const readHistory = () =>
+      evaluate(`fetch("api/history").then((r) => r.json()).then((h) => h.records.find((r) => r.bookTitle.includes("小站夜灯")) || null)`);
+    const readProgress = async () => {
+      const h = await readHistory();
+      if (!h) return null;
+      return evaluate(`fetch("api/progress").then((r) => r.json()).then((p) => p.books[${JSON.stringify(h.bookId)}] || null)`);
+    };
+    const waitFinished = async (label) => {
+      const deadline = Date.now() + 6000;
+      while (Date.now() < deadline) {
+        const h = await readHistory();
+        if (h && h.finished) return h;
+        await sleep(150);
+      }
+      throw new Error(`等待整本听完超时（${label}）：${JSON.stringify(await readHistory())}`);
+    };
+    const assertResetToUnfinished = async (label) => {
+      const h = await readHistory();
+      const p = await readProgress();
+      assert.ok(h && h.finished === false, `${label}：历史应立即恢复为未听完：${JSON.stringify(h)}`);
+      assert.ok(h.position < 3, `${label}：历史位置应回到开头：${JSON.stringify(h)}`);
+      assert.ok(h.duration > 10, `${label}：重播后历史应保留已知时长：${JSON.stringify(h)}`);
+      assert.ok(p && p.finished === false && p.position < 3, `${label}：续听进度应立即恢复为未听完：${JSON.stringify(p)}`);
+    };
+    const seekNearEnd = () =>
+      evaluate(`(() => { const a = window.__audiobookAudio; if (!a || !Number.isFinite(a.duration) || a.duration <= 0) return false; a.currentTime = Math.max(0, a.duration - 0.4); return true; })()`);
+    const isPlaying = () => evaluate(`(() => { const a = window.__audiobookAudio; return !!a && !a.paused; })()`);
+
+    // 回到书架并打开只有一集的《单篇 · 小站夜灯》详情页
+    await click(".tabbar__item", 0);
+    await waitUntil(`!!document.querySelector(".library .book-card")`, "回到书架");
+    const openedDetail = await evaluate(`(() => {
+      const card = [...document.querySelectorAll(".book-card")].find((el) => el.textContent.includes("小站夜灯"));
+      if (!card) return false;
+      card.querySelector(".book-card__open").click();
+      return true;
+    })()`);
+    assert.equal(openedDetail, true, "未找到单集示例书《单篇 · 小站夜灯》");
+    await waitUntil(`!!document.querySelector(".detail")`, "打开书籍详情");
+
+    // 1) 详情页：播完 -> 按钮变为“重新播放” -> 点击后立即恢复未听完
+    await click(".detail__actions .btn--primary");
+    await waitUntil(`(() => { const a = window.__audiobookAudio; return !!a && !a.paused; })()`, "详情页起播");
+    assert.equal(await seekNearEnd(), true, "音频时长未就绪");
+    await waitFinished("详情页");
+    assert.equal(await evaluate(`document.querySelector(".detail__actions .btn--primary")?.textContent.trim()`), "重新播放");
+    await click(".detail__actions .btn--primary");
+    await sleep(800);
+    await assertResetToUnfinished("详情页重新播放");
+    await waitUntil(`(() => { const a = window.__audiobookAudio; return !!a && !a.paused; })()`, "详情页重播开始播放");
+
+    // 2) 播放器主按钮：播完后再点主控播放 -> 立即恢复未听完
+    assert.equal(await seekNearEnd(), true, "音频时长未就绪");
+    await waitFinished("播放器主按钮");
+    await sleep(250);
+    assert.equal(await evaluate(`!!document.querySelector(".player-sheet")`), true, "全屏播放页应保持打开");
+    assert.equal(await evaluate(`document.querySelector(".player--sheet .ctrl--main")?.getAttribute("aria-label")`), "播放");
+    await click(".player--sheet .ctrl--main");
+    await sleep(800);
+    await assertResetToUnfinished("播放器主按钮重播");
+    await waitUntil(`(() => { const a = window.__audiobookAudio; return !!a && !a.paused; })()`, "播放器重播开始播放");
+
+    // 3) 历史页：点击“已听完”的记录 -> 从头重播并立即恢复未听完
+    assert.equal(await seekNearEnd(), true, "音频时长未就绪");
+    await waitFinished("历史页入口");
+    await pressEscape();
+    await waitUntil(`!document.querySelector(".player-sheet")`, "收起播放页");
+    await click(".tabbar__item", 1);
+    await waitUntil(`!!document.querySelector(".history-item")`, "进入历史页");
+    await waitUntil(`document.querySelector(".history-item .history-item__tag--done")?.textContent.trim() === "已听完"`, "历史页显示已听完");
+    await click(".history-item__main", 0);
+    await sleep(800);
+    await assertResetToUnfinished("历史页点击已听完记录");
+    await waitUntil(`(() => { const a = window.__audiobookAudio; return !!a && !a.paused; })()`, "历史页重播开始播放");
+    // 暂停并回到书架，避免干扰后续检查
+    await evaluate(`(() => { const a = window.__audiobookAudio; if (a && !a.paused) a.pause(); return true; })()`);
+    if (await evaluate(`!!document.querySelector(".player-sheet")`)) {
+      await pressEscape();
+      await waitUntil(`!document.querySelector(".player-sheet")`, "收起播放页");
+    }
+    await click(".tabbar__item", 0);
+    await waitUntil(`!!document.querySelector(".library")`, "回到书架");
   });
 
   await check("书架 / 历史 / 设置三页在 360 与 320 宽均不横向溢出", async () => {
@@ -785,7 +1041,7 @@ try {
         hasDelete: !!document.querySelector(".history .btn--danger, .history [aria-label*='删除'], .history [aria-label*='清空']"),
       };
     })()`);
-    assert.equal(memberHist.count, 1);
+    assert.equal(memberHist.count, 1, `普通成员历史条数异常：${JSON.stringify(memberHist)}`);
     assert.equal(memberHist.active, true);
     assert.equal(memberHist.tag, "正在播放");
     assert.equal(memberHist.hasDelete, false);

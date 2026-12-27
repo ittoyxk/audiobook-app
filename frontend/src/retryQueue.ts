@@ -105,6 +105,8 @@ export function createRetryQueue(): RetryQueue {
         entry = { latest: null, running: false, attempts: 0, timer: null };
         entries.set(key, entry);
       }
+      // 新提交的数据重新获得完整重试预算（重试耗尽后继续播放产生的下一次保存仍会按退避重试）。
+      if (!entry.running) entry.attempts = 0;
       entry.latest = task;
       if (entry.timer !== null) {
         window.clearTimeout(entry.timer);

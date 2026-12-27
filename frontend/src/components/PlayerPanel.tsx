@@ -116,6 +116,25 @@ export function PlayerPanel({
     setTailInput("0");
   }, [currentBookId]);
 
+  // 宽屏常驻面板在 ≤1180px 会被样式隐藏（改由全屏播放页承担）：跨过断点收起已打开的浮层，
+  // 否则 Portal 挂到 body 的浮层会脱离面板、孤立地悬浮在窄屏布局上并锁住整个应用。
+  useEffect(() => {
+    if (variant !== "dock") return;
+    const mq = window.matchMedia("(max-width: 1180px)");
+    const sync = () => {
+      if (!mq.matches) return;
+      setSkipOpen(false);
+      setTimerOpen(false);
+      setSkipError(null);
+    };
+    if (typeof mq.addEventListener === "function") {
+      mq.addEventListener("change", sync);
+      return () => mq.removeEventListener("change", sync);
+    }
+    mq.addListener(sync);
+    return () => mq.removeListener(sync);
+  }, [variant]);
+
   const handleToggleSkipEditor = () => {
     if (skipOpen) {
       setSkipOpen(false);

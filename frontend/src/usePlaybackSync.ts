@@ -141,6 +141,9 @@ export function usePlaybackSync({ getLibrary, onAuthLost }: Options): PlaybackSy
       const seq = startSeqRef.current + 1;
       startSeqRef.current = seq;
       activeRef.current = null;
+      // 起播是一次全新会话：丢弃上一次会话缓存的最后一条进度，
+      // 否则旧记录（例如“已听完”）会在 addHistory 返回后被重新提交，覆盖本次起播结果。
+      lastRecordByBookRef.current.delete(book.id);
       api
         .addHistory({
           bookId: book.id,

@@ -48,6 +48,7 @@ const LAST_AUTH_KEY = "audiobook:last-auth";
 const AUTH_MESSAGE_TYPE = "audiobook:auth-result";
 
 const DEFAULT_SETTINGS: Settings = { seekStepSec: 15, rate: 1 };
+const SHEET_MEDIA_QUERY = "(max-width: 1180px)";
 const EMPTY_BOOK_SETTINGS: BookSettingsFile = { version: 1, books: {} };
 const CACHE_CLEANUP_INTERVAL_MS = 5 * 60 * 1000;
 
@@ -94,6 +95,9 @@ export default function App() {
   const [activeFolder, setActiveFolder] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const [sheetOpen, setSheetOpen] = useState(false);
+  // 全屏播放页只在 ≤1180px 存在；宽屏由右侧常驻 .player-dock 承担。与 styles.css 的断点保持一致，
+  // 避免窗口跨过断点后“播放页已隐藏但 sheetOpen 仍为 true”，把 dock 误设为 inert 导致按钮全部点不动。
+  const [narrowViewport, setNarrowViewport] = useState<boolean>(() => window.matchMedia(SHEET_MEDIA_QUERY).matches);
   const [refreshing, setRefreshing] = useState(false);
   const [authBusy, setAuthBusy] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
@@ -101,6 +105,24 @@ export default function App() {
 
   const pendingStateRef = useRef<string | null>(null);
   const toastSeqRef = useRef(0);
+
+  useEffect(() => {
+    const mq = window.matchMedia(SHEET_MEDIA_QUERY);
+    const sync = () => setNarrowViewport(mq.matches);
+    sync();
+    if (typeof mq.addEventListener === "function") {
+      mq.addEventListener("change", sync);
+      return () => mq.removeEventListener("change", sync);
+    }
+    // 旧版 iOS WKWebView / 旧内核只支持 addListener。
+    mq.addListener(sync);
+    return () => mq.removeListener(sync);
+  }, []);
+
+  // 切到宽屏后全屏播放页不再存在：清掉 sheetOpen 状态，防止后续缩回窄屏时莫名弹出。
+  useEffect(() => {
+    if (!narrowViewport && sheetOpen) setSheetOpen(false);
+  }, [narrowViewport, sheetOpen]);
   const contentRef = useRef<HTMLDivElement | null>(null);
   const sheetRef = useRef<HTMLDivElement | null>(null);
   const sheetPullRef = useRef<{
@@ -468,11 +490,13 @@ export default function App() {
     if (!player.track && sheetOpen) setSheetOpen(false);
   }, [player.track, sheetOpen]);
 
-  // 开始播放后自动弹出播放页（≤1180px 显示全屏播放器；宽屏桌面由右侧常驻播放面板展示）。
+  // 开始播放后自动弹出播放页（仅 ≤1180px；宽屏桌面由右侧常驻播放面板展示）。
   // 用户播放中手动收起播放页时不会重复弹出；暂停后再次播放或切换曲目开始播放时会重新打开。
+  const narrowViewportRef = useRef(narrowViewport);
+  narrowViewportRef.current = narrowViewport;
   const playingTrackId = player.isPlaying ? player.track?.id ?? null : null;
   useEffect(() => {
-    if (playingTrackId) setSheetOpen(true);
+    if (playingTrackId && narrowViewportRef.current) setSheetOpen(true);
   }, [playingTrackId]);
 
   // 固定主页：禁止整页被拖动 / 回弹，只允许内部滚动容器（书架、设置、播放器等）自身滚动。
@@ -740,10 +764,10 @@ export default function App() {
         return;
       }
       playBook(book, record.trackId, { explicitStart: true, startAt: record.finished ? 0 : record.position });
-      // 手机 / 窄屏：点击历史记录后直接展开全屏播放页（即使点的正是当前正在播放的同一本书，也给出即时反馈）。
-      setSheetOpen(true);
+      // 手机 / 窄屏：点击历史记录后直接展开全屏播放页（即使点的正是当前正在播放的同一本书，也给出即时反馈）；宽屏由常驻 dock 展示。
+      if (narrowViewport) setSheetOpen(true);
     },
-    [library, playBook, pushToast],
+    [library, playBook, pushToast, narrowViewport],
   );
 
   // ---------- 导航：书架根 / 返回上一级 / 历史 / 设置（与旧弹窗拆开） ----------
@@ -844,7 +868,8 @@ export default function App() {
   }, [library]);
 
   // 全屏播放页：焦点移入播放器、Tab 在播放器内循环、Esc 收起，背景区域设为 inert。
-  const sheetVisible = sheetOpen && Boolean(player.track);
+  // 仅在窄屏且播放页实际渲染时生效；宽屏的 dock 绝不能被设为 inert。
+  const sheetVisible = sheetOpen && Boolean(player.track) && narrowViewport;
   useFocusTrap(sheetVisible, sheetRef, { onEscape: handleCloseSheet, initialFocus: ".player__sheet-head .icon-btn" });
   useEffect(() => {
     if (!sheetVisible) return;
@@ -1316,7 +1341,7 @@ export default function App() {
         </button>
       </nav>
 
-      {sheetOpen && player.track && (
+      {sheetVisible && (
         <div
           className="player-sheet"
           ref={sheetRef}

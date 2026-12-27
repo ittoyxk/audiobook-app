@@ -9,6 +9,12 @@ const FOCUSABLE_SELECTOR = [
   '[tabindex]:not([tabindex="-1"])',
 ].join(",");
 
+/**
+ * 当前激活的焦点陷阱栈：嵌套弹层（例如全屏播放页里的置顶设置浮层）同时激活时，
+ * 只有最内层（最后激活）的陷阱响应 Tab / Esc，避免外层陷阱抢占焦点或把两层一起关掉。
+ */
+const activeTraps: symbol[] = [];
+
 interface FocusTrapOptions {
   /** 按下 Esc 时触发（通常用于关闭弹层）。 */
   onEscape?: () => void;
@@ -39,6 +45,8 @@ export function useFocusTrap(
     const container = containerRef.current;
     if (!container) return;
     const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const trapId = Symbol("focus-trap");
+    activeTraps.push(trapId);
 
     const focusInitial = () => {
       const current = containerRef.current ?? container;
@@ -51,6 +59,8 @@ export function useFocusTrap(
     const frame = window.requestAnimationFrame(focusInitial);
 
     const onKeyDown = (event: KeyboardEvent) => {
+      // 只让最内层陷阱处理键盘事件；外层陷阱保持静默，焦点归还时才重新接管。
+      if (activeTraps[activeTraps.length - 1] !== trapId) return;
       if (event.key === "Escape") {
         if (onEscapeRef.current) {
           event.preventDefault();
@@ -86,6 +96,8 @@ export function useFocusTrap(
     return () => {
       window.cancelAnimationFrame(frame);
       document.removeEventListener("keydown", onKeyDown, true);
+      const index = activeTraps.lastIndexOf(trapId);
+      if (index >= 0) activeTraps.splice(index, 1);
       window.setTimeout(() => {
         if (previous && previous.isConnected) previous.focus({ preventScroll: true });
       }, 0);
