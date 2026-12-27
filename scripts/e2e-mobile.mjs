@@ -208,6 +208,26 @@ async function click(selector, index = 0) {
   assert.equal(result, "ok", `点击失败：${selector}[${index}] 不存在`);
 }
 
+/** 真实鼠标点击（CDP 输入事件，产生用户激活 / 手势上下文，用于验证 iOS 首次起播须在手势内调用 play()）。 */
+async function clickReal(selector, index = 0) {
+  const point = await evaluate(`(() => {
+    const el = document.querySelectorAll(${JSON.stringify(selector)})[${index}];
+    if (!el) return null;
+    el.scrollIntoView({ block: "center", behavior: "instant" });
+    const r = el.getBoundingClientRect();
+    return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+  })()`);
+  assert.ok(point, `真实点击目标不存在：${selector}[${index}]`);
+  await sleep(150);
+  const settled = await evaluate(`(() => {
+    const el = document.querySelectorAll(${JSON.stringify(selector)})[${index}];
+    const r = el.getBoundingClientRect();
+    return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+  })()`);
+  await send("Input.dispatchMouseEvent", { type: "mousePressed", x: settled.x, y: settled.y, button: "left", clickCount: 1 });
+  await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: settled.x, y: settled.y, button: "left", clickCount: 1 });
+}
+
 async function pressEscape() {
   await send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27 });
   await send("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27 });
@@ -381,13 +401,34 @@ try {
     await screenshot("library");
   });
 
-  await check("点击播放后：自动展开全屏播放页并同步 Media Session，收起后迷你播放器贴在标签栏上方", async () => {
-    await click(".book-card__play", 0);
+  await check("点击播放后：在用户手势内同步起播（iOS 首次不无声），自动展开全屏播放页并同步 Media Session，收起后迷你播放器贴在标签栏上方", async () => {
+    // 记录每次 HTMLMediaElement.play() 调用时是否处于用户激活（手势）上下文：
+    // iOS Safari / WKWebView 只允许手势调用栈内的 play()，若等 loadedmetadata 再起播会被 NotAllowedError 静默拒绝。
+    await evaluate(`(() => {
+      window.__playGestureLog = [];
+      const proto = HTMLMediaElement.prototype;
+      if (!proto.play.__gestureProbe) {
+        const orig = proto.play;
+        const wrapped = function () {
+          window.__playGestureLog.push({ active: !!(navigator.userActivation && navigator.userActivation.isActive), t: Math.round(performance.now()) });
+          return orig.apply(this, arguments);
+        };
+        wrapped.__gestureProbe = true;
+        proto.play = wrapped;
+      }
+      return true;
+    })()`);
+    await clickReal(".book-card__play", 0);
     await waitUntil(
       `(() => { const s = document.querySelector(".player-sheet"); if (!s) return false; const r = s.getBoundingClientRect(); return r.height > 0 && r.width > 0; })()`,
       "全屏播放页自动展开",
     );
     await waitUntil(`(() => { const a = window.__audiobookAudio; return !!a && !a.paused; })()`, "音频开始播放");
+    const playGesture = await evaluate(`window.__playGestureLog || []`);
+    assert.ok(
+      playGesture.some((call) => call.active),
+      `首次起播应在用户手势内同步调用 play()，否则 iOS 首次播放会被静默拦截：${JSON.stringify(playGesture)}`,
+    );
     await waitUntil(`navigator.mediaSession && navigator.mediaSession.playbackState === "playing"`, "Media Session 播放状态同步");
     const meta = await evaluate(`(() => {
       const m = navigator.mediaSession && navigator.mediaSession.metadata;
@@ -497,7 +538,7 @@ try {
     const firstTitle = resynced.title;
     await evaluate(`(() => { window.__mediaSpy.states.length = 0; window.__mediaSpy.handlers.nexttrack(); return true; })()`);
     await waitUntil(
-      `(() => { const m = navigator.mediaSession.metadata; const a = window.__audiobookAudio; return !!a && !a.paused && !!m && !!m.title && m.title !== ${JSON.stringify(firstTitle)}; })()`,
+      `(() => { const m = navigator.mediaSession.metadata; const a = window.__audiobookAudio; return !!a && !a.paused && a.readyState >= 2 && navigator.mediaSession.playbackState === "playing" && !!m && !!m.title && m.title !== ${JSON.stringify(firstTitle)}; })()`,
       "锁屏「下一集」切到下一集",
     );
     const nextTitle = await evaluate(`navigator.mediaSession.metadata.title`);
@@ -508,14 +549,14 @@ try {
     // 锁屏「上一集」：回到上一集
     await evaluate(`(() => { window.__mediaSpy.handlers.previoustrack(); return true; })()`);
     await waitUntil(
-      `(() => { const m = navigator.mediaSession.metadata; const a = window.__audiobookAudio; return !!a && !a.paused && !!m && m.title === ${JSON.stringify(firstTitle)}; })()`,
+      `(() => { const m = navigator.mediaSession.metadata; const a = window.__audiobookAudio; return !!a && !a.paused && a.readyState >= 2 && navigator.mediaSession.playbackState === "playing" && !!m && m.title === ${JSON.stringify(firstTitle)}; })()`,
       "锁屏「上一集」切回上一集",
     );
 
     // 本章播完自动连播下一集：整个过程 playbackState 不得出现 none（旧实现会在加载新一集时写 none）
     await evaluate(`(() => { window.__mediaSpy.states.length = 0; window.__audiobookAudio.dispatchEvent(new Event("ended")); return true; })()`);
     await waitUntil(
-      `(() => { const m = navigator.mediaSession.metadata; const a = window.__audiobookAudio; return !!a && !a.paused && !!m && m.title === ${JSON.stringify(nextTitle)}; })()`,
+      `(() => { const m = navigator.mediaSession.metadata; const a = window.__audiobookAudio; return !!a && !a.paused && a.readyState >= 2 && navigator.mediaSession.playbackState === "playing" && !!m && m.title === ${JSON.stringify(nextTitle)}; })()`,
       "播完自动连播下一集",
     );
     const autoStates = await evaluate(`window.__mediaSpy.states.slice()`);
@@ -914,14 +955,14 @@ try {
 
     // 1) 详情页：播完 -> 按钮变为“重新播放” -> 点击后立即恢复未听完
     await click(".detail__actions .btn--primary");
-    await waitUntil(`(() => { const a = window.__audiobookAudio; return !!a && !a.paused; })()`, "详情页起播");
+    await waitUntil(`(() => { const a = window.__audiobookAudio; return !!a && !a.paused && a.readyState >= 2 && Number.isFinite(a.duration) && a.duration > 0; })()`, "详情页起播");
     assert.equal(await seekNearEnd(), true, "音频时长未就绪");
     await waitFinished("详情页");
     assert.equal(await evaluate(`document.querySelector(".detail__actions .btn--primary")?.textContent.trim()`), "重新播放");
     await click(".detail__actions .btn--primary");
     await sleep(800);
     await assertResetToUnfinished("详情页重新播放");
-    await waitUntil(`(() => { const a = window.__audiobookAudio; return !!a && !a.paused; })()`, "详情页重播开始播放");
+    await waitUntil(`(() => { const a = window.__audiobookAudio; return !!a && !a.paused && a.readyState >= 2 && Number.isFinite(a.duration) && a.duration > 0; })()`, "详情页重播开始播放");
 
     // 2) 播放器主按钮：播完后再点主控播放 -> 立即恢复未听完
     assert.equal(await seekNearEnd(), true, "音频时长未就绪");
@@ -932,7 +973,7 @@ try {
     await click(".player--sheet .ctrl--main");
     await sleep(800);
     await assertResetToUnfinished("播放器主按钮重播");
-    await waitUntil(`(() => { const a = window.__audiobookAudio; return !!a && !a.paused; })()`, "播放器重播开始播放");
+    await waitUntil(`(() => { const a = window.__audiobookAudio; return !!a && !a.paused && a.readyState >= 2 && Number.isFinite(a.duration) && a.duration > 0; })()`, "播放器重播开始播放");
 
     // 3) 历史页：点击“已听完”的记录 -> 从头重播并立即恢复未听完
     assert.equal(await seekNearEnd(), true, "音频时长未就绪");
@@ -945,7 +986,7 @@ try {
     await click(".history-item__main", 0);
     await sleep(800);
     await assertResetToUnfinished("历史页点击已听完记录");
-    await waitUntil(`(() => { const a = window.__audiobookAudio; return !!a && !a.paused; })()`, "历史页重播开始播放");
+    await waitUntil(`(() => { const a = window.__audiobookAudio; return !!a && !a.paused && a.readyState >= 2 && Number.isFinite(a.duration) && a.duration > 0; })()`, "历史页重播开始播放");
     // 暂停并回到书架，避免干扰后续检查
     await evaluate(`(() => { const a = window.__audiobookAudio; if (a && !a.paused) a.pause(); return true; })()`);
     if (await evaluate(`!!document.querySelector(".player-sheet")`)) {

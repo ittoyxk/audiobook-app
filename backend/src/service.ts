@@ -101,6 +101,8 @@ export function resolveUser(headers: IncomingHttpHeaders): RequestUser | null {
 interface CacheEntry {
   result: BuildResult;
   builtAt: number;
+  /** 最近一次被音频流解析使用的时间：正在收听时维护任务保留该账号的书库快照，避免长章节播放中反复整库重扫。 */
+  lastAccessAt: number;
 }
 
 interface StreamCacheEntry {
@@ -174,6 +176,27 @@ export class AudiobookService {
     }));
   }
 
+  /** 检查指定真实路径的书库根目录当前是否仍在用户授权目录列表中（轻量复核，不重建整个书库）。 */
+  private async isRootStillAuthorized(access: LibraryAccess, rootReal: string): Promise<boolean> {
+    if (access.mode === "local") return true;
+    let paths: string[];
+    try {
+      paths = await getUserAccessibleFolders(access.uid, APP_NAME);
+    } catch (error) {
+      const detail = error instanceof TrimApiError ? error.message : "未知错误";
+      throw new HttpError(502, `无法读取飞牛 fnOS 授权目录：${detail}`);
+    }
+    const unique = [...new Set(paths)].filter((item) => item.startsWith("/") && !item.includes("\u0000"));
+    for (const raw of unique) {
+      try {
+        if ((await fs.realpath(raw)) === rootReal) return true;
+      } catch {
+        // 忽略已不存在或无法解析的授权路径
+      }
+    }
+    return false;
+  }
+
   private async checkReadable(access: LibraryAccess, realPaths: string[]): Promise<Set<string>> {
     if (realPaths.length === 0) return new Set();
     if (access.mode === "local") return new Set(realPaths);
@@ -189,7 +212,7 @@ export class AudiobookService {
     const access = this.accessIdentity(user);
     const roots = await this.resolveRoots(access, language);
     const result = await buildLibrary(access.mode, roots, (paths) => this.checkReadable(access, paths));
-    return { result, builtAt: Date.now() };
+    return { result, builtAt: Date.now(), lastAccessAt: Date.now() };
   }
 
   private async load(user: RequestUser, language: string, force: boolean): Promise<CacheEntry> {
@@ -269,8 +292,27 @@ export class AudiobookService {
       return { ...cached.record };
     }
 
-    let entry = await this.load(user, lang, false);
-    let record = entry.result.tracks.get(trackId);
+    const libKey = `${user.uidText}:${lang}`;
+    // 音频流请求（切集 / 拖动进度 / 弱网重连后的 Range 续传）优先复用内存里已有的书库快照，
+    // 不必为了定位一条曲目在每个新集开始时整库重扫（大书库会拖慢起播甚至造成集间卡顿）：
+    // - 快照仍在 15s 新鲜期内：直接使用；
+    // - 快照已过期：只轻量复核“曲目所属根目录是否仍被授权”，仍授权则继续使用，授权已变化才重建。
+    // 下方仍逐项重新校验真实路径、普通文件、根目录边界与读权限；快照里找不到该曲目时再按需重建。
+    let entry: CacheEntry | undefined = this.cache.get(libKey);
+    let record = entry?.result.tracks.get(trackId);
+    if (entry && record && Date.now() - entry.builtAt >= CACHE_TTL_MS) {
+      const access = this.accessIdentity(user);
+      const stillAuthorized = await this.isRootStillAuthorized(access, record.rootReal);
+      if (!stillAuthorized) {
+        this.cache.delete(libKey);
+        entry = undefined;
+        record = undefined;
+      }
+    }
+    if (!entry || !record) {
+      entry = await this.load(user, lang, false);
+      record = entry.result.tracks.get(trackId);
+    }
     if (!record) {
       entry = await this.load(user, lang, true);
       record = entry.result.tracks.get(trackId);
@@ -294,8 +336,10 @@ export class AudiobookService {
     }
 
     const resolved: TrackRecord = { ...record, realPath: realNow, size: stat.size };
+    // 标记快照仍被使用：维护任务不会在 60s 后清掉正在收听的账号快照，避免切到下一集时又要整库重扫。
+    entry.lastAccessAt = Date.now();
     // 缓存访问结果前再次确认书库快照仍然有效：快照已被失效重建的不写入，避免返回旧路径。
-    if (this.cache.get(`${user.uidText}:${lang}`) === entry) {
+    if (this.cache.get(libKey) === entry) {
       this.streamCache.set(cacheKey, { record: resolved, cachedAt: Date.now() });
     }
     return { ...resolved };
@@ -310,7 +354,7 @@ export class AudiobookService {
     let removedCaches = 0;
     let removedStreams = 0;
     for (const [key, entry] of this.cache) {
-      if (now - entry.builtAt > STALE_CACHE_RETENTION_MS) {
+      if (now - Math.max(entry.builtAt, entry.lastAccessAt) > STALE_CACHE_RETENTION_MS) {
         this.cache.delete(key);
         removedCaches += 1;
       }

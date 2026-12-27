@@ -480,6 +480,18 @@ export function useAudioPlayer({ settings, bookSettings, progress, onProgress, s
       audio.src = streamUrl(nextTrack.id);
       audio.load();
       audio.playbackRate = rateRef.current;
+      if (options.autoplay) {
+        // iOS Safari / WKWebView 只允许在用户手势调用栈内调用 play()：若等到 loadedmetadata 事件里再 play()，
+        // 首次起播会被 NotAllowedError 静默拒绝（点了播放没有声音也没有提示）。在点击 / 切集的手势内同步发起
+        // play()，浏览器会等待数据就绪后自动开始播放；loadedmetadata 里的再次 play() 作为自动连播与
+        // 快照恢复（非手势场景）的兜底。
+        const earlyPlay = audio.play();
+        if (earlyPlay) {
+          earlyPlay.catch(() => {
+            // 非手势场景（如刷新后自动续播被拦截）被拒绝时保持暂停即可，loadedmetadata 会再次尝试并更新加载状态。
+          });
+        }
+      }
       // 起播 / 切集时立即保存一次新曲目的起始位置（未听完）：进度与历史不必等到下一个 8 秒保存点，
       // “听完后从播放器重播”也能立刻把历史与续听进度从“已听完”恢复为未听完。
       // 同一集重播（如听完重播）沿用已知时长，避免历史页短暂显示为 00:00 / 未知时长。
@@ -662,6 +674,9 @@ export function useAudioPlayer({ settings, bookSettings, progress, onProgress, s
     };
 
     const handlePause = () => {
+      // 切集时先 pause() 再在同一手势内 play()，旧音源排队的 pause 事件可能在新 play() 之后才到达；
+      // 元素当前并未暂停时忽略该过期事件，避免把新曲目的播放状态误置为暂停。
+      if (!audio.paused) return;
       isPlayingRef.current = false;
       setPlaying(false);
       setLoading(false);
@@ -898,6 +913,9 @@ export function useAudioPlayer({ settings, bookSettings, progress, onProgress, s
         if (name !== "AbortError" && name !== "NotAllowedError") setError("无法继续播放，请重试");
       });
     } else {
+      // 正在播放（或起播的 play() 已发出、仍在校验数据）：暂停并取消尚未完成的加载后自动起播，
+      // 避免加载期间点暂停后 loadedmetadata 又把播放重新拉起。
+      pendingRef.current.autoplay = false;
       audio.pause();
     }
   }, []);
